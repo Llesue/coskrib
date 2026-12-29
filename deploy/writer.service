@@ -1,0 +1,23 @@
+[Unit]
+Description=Writer realtime shared document
+Documentation=file:///opt/writer/README.md
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/writer
+Environment=BIND_ADDR=0.0.0.0:3100
+Environment=DATA_DIR=/var/lib/writer
+Environment=RUST_LOG=writer=info
+Environment=SECURE_COOKIES=false
+ExecStart=/opt/writer/bin/writer
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/writer
+
+[Install]
+WantedBy=multi-user.target

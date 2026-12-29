@@ -1,0 +1,30 @@
+# Rust / local deployment artifact
+/target/
+/bin/
+/data/
+*.log
+
+# Frontend
+/web/node_modules/
+/web/dist/
+/web/.vite/
+
+# Android build outputs & signing secrets (never commit these)
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/keystore.properties
+/android/*.keystore
+
+# Local secrets / env files
+.env
+.env.*
+*.secret
+
+# Local / QA artifacts (never commit personal screenshots or infra info)
+/screenshots/
+/test-results/
+/playwright-report/
+.build-host
+.DS_Store

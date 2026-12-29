@@ -1,0 +1,260 @@
+# Writer
+
+一张实时的共享纸：多人同时编辑**同一篇文档**（Google Docs 式所见即所得），带标题 H1–H3 与侧边大纲、匿名身份 `AnonNNNN`、实时光标与在线状态、统一的方形图片缩略图 / 灯箱、Owner / 公开私密 / 4 位密码 / 锁定编辑、Markdown / 纯文本导出，以及由 Rust 直出的 SEO 首屏。另提供原生 Android 客户端（Kotlin + Compose + WebView 外壳）。
+
+- **单个 Rust 二进制**：HTTP API、WebSocket/SSE、SQLite 持久化、Yjs 权威合并、SEO 页面、静态资源全部在 `writer` 一个进程里；运行时不依赖 Node。
+- **纯 JavaScript 前端**：Svelte 5 + Bits UI（headless、无样式、可访问）+ Tailwind CSS v4 + Vite + ProseMirror + Yjs；仓库内没有 TypeScript 代码、没有 `tsconfig`。
+- **实时协作**：Yjs（浏览器）↔ `yrs`（Rust 服务端权威合并）。WebSocket 是唯一可编辑通道；SSE 是只读实时流兼 WebSocket 不可用时的自动降级通道。
+
+## 快速开始
+
+前置：Rust（1.85+，本项目在 1.100 验证）、Bun（或 npm/pnpm）、SQLite 由 `rusqlite` 内置编译，无需系统安装。
+
+```bash
+# 1. 构建前端（产物在 web/dist，构建期会被 rust-embed 内嵌进二进制）
+cd web
+bun install
+bun run build
+cd ..
+
+# 2. 构建并运行 Rust 服务
+cargo build --release
+BIND_ADDR=0.0.0.0:3000 DATA_DIR=./data ./target/release/writer
+```
+
+打开 `http://localhost:3000` 会跳转到 `/main`。`data/` 目录会保存 `writer.db`（SQLite）与 `uploads/`（图片原图），部署时记得持久化并备份。
+
+> 如果只想在本机运行，前端可以直接 `bun run dev`（默认 5173，代理 `/api`、WebSocket 到 `VITE_API_TARGET`，默认 `http://127.0.0.1:3000`），后端 `cargo run`。
+
+### 部署为 systemd 常驻服务
+
+仓库里的 `deploy/writer.service` 是部署单元示例（程序目录 `/opt/writer`，二进制 `/opt/writer/bin/writer`，数据目录 `/var/lib/writer`，监听 `0.0.0.0:3100`）：
+
+```bash
+install -d /opt/writer/bin /var/lib/writer
+install -m 755 target/release/writer /opt/writer/bin/writer
+cp deploy/writer.service /etc/systemd/system/writer.service
+systemctl daemon-reload
+systemctl enable --now writer.service
+systemctl status writer.service --no-pager
+```
+
+查看日志与重启：
+
+```bash
+journalctl -u writer.service -f
+systemctl restart writer.service
+```
+
+部署到局域网 IP 且没有域名时，`PUBLIC_BASE_URL` 可以留空（canonical / sitemap 会按请求的 `Host` 生成）；以后绑定域名并上 HTTPS 时设置 `PUBLIC_BASE_URL=https://example.com`、`SECURE_COOKIES=true`。
+
+### 构建 Android 客户端
+
+Android 工程位于 `android/`（Kotlin + Compose，包名 `com.writer.app`，minSdk 29 / targetSdk 36），版本号直接读取仓库根目录 `VERSION`。签名配置来自本地的 `android/keystore.properties` 与 keystore 文件（均已 `.gitignore`，不要提交）：
+
+```bash
+cd android
+export ANDROID_HOME="$HOME/android-sdk" ANDROID_SDK_ROOT="$HOME/android-sdk"
+./gradlew --no-daemon assembleRelease
+# 产物：app/build/outputs/apk/release/app-release.apk（已签名）
+adb install -r app/build/outputs/apk/release/app-release.apk
+```
+
+也可以把重活交给远程构建机：
+
+```bash
+WRITER_BUILD_HOST=build-box \
+  ./scripts/remote.sh 'cd android && ANDROID_HOME="$HOME/android-sdk" ./gradlew --no-daemon assembleRelease'
+```
+
+当前实现为「原生外壳 + WebView」：首次启动引导填写服务器地址（已预置默认地址，可改成自己的域名；保存在本地 SharedPreferences，可在底栏「设置」修改或清除 Cookie / 本地存储）；网页内的导出与图片下载通过 JS Bridge 交给系统下载管理器（带上同源 Cookie，保存到 `Downloads/Writer/`）；`target="_blank"` 与站外链接交给系统浏览器；`<input type=file>` 调起系统图片选择器。WebView 仅允许访问配置的 Writer 服务器同源页面，禁用文件访问与多窗口脚本。
+
+## 功能一览
+
+| 能力 | 行为 |
+| --- | --- |
+| 实时共享文档 | 所有人在同一份 ProseMirror 富文本文档里直接输入；字符级合并、无提交按钮、无“每人一条”留言；`Ctrl/⌘+Z` 只撤销自己的操作 |
+| 匿名身份 | 浏览器指纹（本地哈希）+ HttpOnly 身份 Cookie → `AnonNNNN`（数字随机且稳定）；指纹只用于昵称，不作为权限凭据 |
+| 在线与输入提示 | Yjs awareness：远端光标显示 `AnonNNNN` 名字标签与选区颜色；输入时标签全不透明，停止输入 5 秒后变淡（`opacity: .42`），对方失焦/切走时隐藏其光标；工具栏右侧显示在线头像，成员输入时显示「AnonNNNN 正在输入…」 |
+| 所见即所得格式 | 加粗、斜体、下划线、删除线、spoiler、行内代码、代码块（可带语言）、引用、链接、内联图片、**标题 H1–H3**；仍不支持列表、表格、原始 HTML；粘贴外部富文本会过滤降级 |
+| 标题与大纲 | 工具栏 H1/H2/H3 按钮或 Markdown `# `/`## `/`### ` 输入标题；`Ctrl/⌘+Alt+1/2/3` 设置标题、`Ctrl/⌘+Alt+0` 还原正文。存在标题时，宽屏（≥1240px）右侧显示粘性大纲、自动高亮当前章节并支持点击跳转；SEO 首屏按 `h2/h3/h4` 语义输出 |
+| Markdown 快捷输入 | `**粗体**`、`*斜体*`、`__下划线__`、`~~删除线~~`、`||剧透||`、`` `代码` ``、`[文字](https://…)`、`# ` 标题、`> ` 引用、```` ```语言 ```` + 空格代码块；代码块末尾输入 ```` ``` ```` + 回车退出；工具栏和快捷键（`Ctrl/⌘+B/I/U`、`Shift+X`、`Shift+P`、`E`、`Alt+C`、`Shift+9`、`K`）同步可用 |
+| 图片 | 编辑器内右键「上传图片…」，或工具栏图片按钮 / 直接粘贴截图 / 拖入图片；编辑器与 SEO 页统一使用 68×68 px 方形缩略图（移动端 58×58 px，`object-fit: cover`）；点击打开灯箱看原图，可下载原图 |
+| 顶部菜单与下载 | 右上角「⋯」菜单集中放置复制链接、下载 Markdown（`.md`，保留标题、加粗、剧透、代码块等语法，导出最近一次保存的快照）/ 纯文本（`.txt`）、锁定开关（Owner）、文章设置（Owner）与删除文章（Owner）；顶部只保留在线状态、主题切换、新建与更多菜单，标题左侧的 Writer 图标与 URL 标题基线对齐 |
+| 版本号 | 编辑页底部、新建页脚注、PIN 门 / 404 / 加载 / 错误页、SEO 页脚与 `/api/health` 均显示版本；单一来源为仓库根目录 `VERSION`，开发期使用 `v0.0.1-beta.N`，正式发布才去掉 beta 后缀 |
+| 新建 | `/new` 表单可自定义 URL 或随机生成；任何不存在的单段地址（如 `/newarticle`）显示「创建这篇文章」并成为 Owner；`/main` 初始无主，第一位点击「认领 Owner」的浏览器成为 Owner |
+| 公开 / 私密 | 公开：拿到链接即可查看；未锁定时打开即自动成为成员并可编辑。私密：进入需 4 位数字密码，修改密码或转为私密时立即断开所有非 Owner 实时连接 |
+| 锁定编辑 | 锁定后**已有成员和 Owner**继续实时编辑；**新访客只读**（工具栏禁用、无法写入、仍可下载）；Owner 解锁后，已打开的只读访客会自动升级为成员 |
+| Owner | 可设置公开/私密、修改 4 位 PIN、锁定/解锁、开关搜索引擎收录、删除整篇文章；也可以像其他成员一样直接选中删除正文内容 |
+| 删除 | 设置或「⋯」菜单 → 删除文章，需输入完整 slug 确认；所有在线成员被带回 `/main` |
+| SEO | Rust 为每篇公开文章直出 `<title>`、description、canonical、Open Graph、Twitter Card、JSON-LD 与已发布正文 HTML；私密文章只返回通用壳 + `X-Robots-Tag: noindex, nofollow`；不存在的地址返回真实 404；`/robots.txt`、`/sitemap.xml` 动态生成；公开文章图片可无 Cookie 抓取（用于 `og:image`），私密图片需要鉴权 |
+| 收录开关 | 公开文章默认允许收录；Owner 可在「文章设置」关闭，关闭后加 `noindex` 并移出 `sitemap.xml`；私密文章永不收录 |
+| 主题与适配 | 暖纸张浅色 / 深色主题（本地存储）；桌面、平板、手机响应式；统一细滚动条（浅/深色自动适配，弹窗内圆角不被滚动条遮挡）；尊重 `prefers-reduced-motion` |
+| Android 客户端 | 原生 Kotlin + Jetpack Compose 外壳内嵌系统 WebView，完整复用 Web 编辑体验；首次启动填写服务器地址（预置默认地址，可修改），原生底栏（后退 / 主页 / 刷新 / 设置）、图片选择上传、文件下载、外部链接跳转浏览器、断网错误页与重试；跟随网页主题切换状态栏 |
+
+### 权限模型
+
+| 场景 | 查看 | 编辑 | 说明 |
+| --- | --- | --- | --- |
+| 公开、未锁定 | 所有人 | 打开页面即自动加入成员，可编辑 | 新浏览器首次 GET 文档状态即入成员表 |
+| 公开、已锁定 | 所有人 | 仅 Owner + 已加入成员 | 新访客只读；解除锁定后新访客下次打开即可编辑 |
+| 私密、未锁定 | Owner 或输入正确 PIN 的浏览器 | 输入 PIN 后自动加入成员，可编辑 | PIN 5 次错误锁定 10 分钟（按文章 + IP） |
+| 私密、已锁定 | Owner 或输入正确 PIN 的浏览器 | 仅 Owner + 已加入成员 | 锁定期间新输入 PIN 的访客只读 |
+
+**Owner 身份**通过创建文章时下发的 HttpOnly Cookie（`wr_o_<articleId>`）识别。清除 Cookie 或换设备会失去 Owner 权限；当前版本没有恢复密钥/多设备管理。
+
+**匿名名字**由浏览器指纹哈希映射，指纹在本机计算，仅哈希发给服务端。相同浏览器配置（如无痕窗口、同型号自动化浏览器）可能得到相同指纹；此时身份 Cookie 仍可区分，但清 Cookie 后会共享同一个 `AnonNNNN`。
+
+## Markdown 方言（导出与 SEO 渲染）
+
+| 语法 | 渲染 |
+| --- | --- |
+| `**文字**` / `***文字***` | 加粗 / 加粗斜体 |
+| `*文字*` | 斜体 |
+| `__文字__` | 下划线 |
+| `~~文字~~` | 删除线 |
+| `\|\|文字\|\|` | spoiler（编辑器/查看页悬停或点击显示） |
+| `` `代码` `` | 行内代码 |
+| ```` ```语言 ... ``` ```` | 代码块（围栏长度随内容自动加长） |
+| `# 标题` / `## 标题` / `### 标题` | 一级至三级标题（SEO 页渲染为 `h2`/`h3`/`h4`，仅支持前三档） |
+| `> 文字` | 引用 |
+| `[文字](https://…)` / `[文字](mailto:…)` | 链接（仅 http/https/mailto；`rel="nofollow ugc noopener noreferrer"`） |
+| `![alt](/api/articles/<slug>/attachments/<id>)` | 仅允许本文附件地址的图片；外部图片在 SEO 渲染中降级为文字 |
+
+普通文字里的 Markdown 控制字符由编辑器在快照里转义。服务端 `src/markdown.rs` 对快照再做一次严格转义渲染（不信任客户端 HTML），并负责 `.md` 快照 / `.txt` 导出与 SEO 首屏的一致性。
+
+## 配置项
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `BIND_ADDR` | `0.0.0.0:3000`（或 `0.0.0.0:$PORT`） | 监听地址；`PORT` 也可用 |
+| `DATA_DIR` | `./data` | SQLite `writer.db` 与 `uploads/` 所在目录 |
+| `PUBLIC_BASE_URL` | 自动从请求 `Host` 推导 | 生成 canonical / OG / sitemap / 导出里的绝对地址；生产强烈建议显式设置，如 `https://example.com` |
+| `SECURE_COOKIES` | `false` | HTTPS 部署时设为 `true`（Cookie 加 `Secure`；也会影响默认推导的 URL scheme） |
+| `TRUST_PROXY` | `false` | 仅在可信反代后面设为 `true`，才会采用 `X-Forwarded-Proto` / `X-Forwarded-For`（用于 URL scheme 与 PIN 限流 IP） |
+| `APP_SECRET` | 首次启动随机生成并存库 | ≥32 字节的 hex（64 个 hex 字符）；用于私密访问令牌 HMAC。多实例共享数据库时才需要显式设置 |
+| `RUST_LOG` | `writer=info` | tracing 日志过滤 |
+
+健康检查：`GET /api/health` 返回 `{"status":"ok","version":"0.0.1-beta.1"}`，版本号由仓库根目录 `VERSION` 经 `build.rs` 注入，与前端、SEO 页脚和 Android `versionName` 保持一致。
+
+### 反向代理提示
+
+- WebSocket：`/api/articles/<slug>/ws` 需要 `Upgrade` / `Connection` 头。
+- SSE：`/api/articles/<slug>/events` 需要关闭响应缓冲（Nginx `proxy_buffering off;` / `X-Accel-Buffering: no` 已在响应中设置）。
+- 保留原始 `Host`，设置 `PUBLIC_BASE_URL=https://你的域名`、`SECURE_COOKIES=true`、`TRUST_PROXY=true`。
+- 上传接口最大 8 MB 图片（请求体上限 9 MB），按需调整反代 `client_max_body_size`。
+
+## 架构
+
+```
+浏览器
+  ProseMirror (WYSIWYG) + Yjs (CRDT) + Awareness
+      │ WebSocket  /api/articles/:slug/ws       （编辑：document update / awareness / snapshot）
+      │ EventSource /api/articles/:slug/events  （只读兜底：sync_state + 增量更新 + 状态事件）
+      ▼
+Rust 单进程 (Axum)
+  ├─ identity：指纹 → AnonNNNN，HttpOnly Cookie
+  ├─ auth：Owner Cookie、PIN（Argon2）、HMAC 访问令牌、限流
+  ├─ Room：内存 yrs::Doc + awareness 缓存 + 订阅者广播 + 防抖持久化
+  ├─ SQLite：articles / documents(state BLOB, content_md, content_text) / attachments / members / identities
+  ├─ 文件：DATA_DIR/uploads/<articleId>/<attachmentId>.<ext>
+  ├─ SEO：Markdown→安全 HTML；按文章直出首屏；robots / sitemap / 404 / noindex
+  └─ 静态资源：Vite 构建产物（rust-embed 内嵌）
+```
+
+### 实时协议要点
+
+- 连接时服务端发送 `sync_state { update: base64 }`（完整 Yjs 状态）与缓存中的 awareness；客户端应用后把自己的完整状态合并回服务端（Yjs update 幂等，天然支持离线/重连补齐）。
+- 客户端发送：`update`（Yjs 增量）、`awareness`（Yjs awareness 二进制，服务端不解析只缓存转发）、`snapshot`（防抖约 420ms 的 Markdown + 纯文本快照，用于导出与 SEO）。
+- 服务端向订阅者推送：`doc_update`、`awareness`、`awareness_remove`、`presence`、`article_updated`、`access_revoked`、`article_deleted`、`error`。
+- 只读/被撤销权限的连接无法提交 `update`/`snapshot`；切换私密或修改 PIN 时服务端向所有非 Owner 连接发送 `access_revoked` 并关闭。
+- 客户端 WebSocket 断开或 2.2 秒内未连上时，自动打开 SSE 只读同步并在后台按退避重连 WebSocket；恢复后关闭 SSE 并自动恢复编辑。SSE 模式下发送的任何编辑都会被客户端禁用（服务端也不接受）。
+
+### 数据与持久化
+
+- Yjs 文档状态在内存中由 `yrs` 权威合并；有改动后约 180ms 防抖写回 `documents.state`，文章删除时停止写回。进程被强杀时可能丢失最后不到一秒的编辑；正常关闭/切页前快照已经过 WebSocket 发送。
+- Markdown/纯文本快照即时写入 `documents.content_md/content_text`，同时更新 `articles.updated_at`（sitemap `lastmod` 来源）。
+- 超过 24 小时且不再出现在快照 Markdown 中的上传附件会由后台任务清理（启动 2 分钟后首次执行，之后每小时一次）。
+- 删除文章会级联删除文档、成员关系、附件记录并移除对应上传目录。
+
+## 开发与测试
+
+```bash
+# 后端格式 / Lint / 单元 + 集成测试（10 个单元测试 + 8 个集成测试，含真实 WebSocket/SSE 协议测试）
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+
+# 前端 Lint / 序列化单测 / 生产构建（10 个序列化 / 纯文本单测）
+cd web
+bun run lint
+bun test tests
+bun run build
+```
+
+端到端浏览器 QA 脚本在 `scripts/e2e.mjs`（Playwright/Chromium，覆盖多客户端实时合并、并发输入、端到端光标/正在输入/5 秒淡出/失焦隐藏、标题与大纲、格式快捷输入、工具栏/撤销重做、右键与工具栏上传图片、方形缩略图、灯箱、「⋯」菜单下载/锁定/设置、弹窗滚动条与圆角、版本号、SEO、锁定与解锁升级、私密 PIN、错误 PIN、PIN 轮换、SSE 降级与自动恢复、深色/移动端与删除流程，共 117 个断言）：
+
+```bash
+# 1. 构建并启动一个使用空 DATA_DIR 的服务（推荐 3000 端口）
+DATA_DIR=/tmp/writer-e2e-data BIND_ADDR=127.0.0.1:3000 ./target/debug/writer &
+
+# 2. 在已安装 Playwright + Chromium 的环境运行
+cd web && bun install && cd ..   # 若尚未安装前端依赖
+E2E_BASE=http://127.0.0.1:3000 E2E_SHOTS=/tmp/writer-e2e-shots \
+  PLAYWRIGHT_MODULE=playwright CHROME_PATH=/path/to/chrome \
+  node scripts/e2e.mjs
+```
+
+远程构建脚本 `scripts/remote.sh` 用于把工程同步到构建机执行重活（编译、测试、浏览器 QA）；默认读取环境变量 `WRITER_BUILD_HOST` 或本地 `.build-host`（已在 `.gitignore` 中忽略，不要提交构建机信息）。
+
+## 目录结构
+
+```
+src/
+  main.rs / lib.rs       启动、路由装配、后台清理任务、安全响应头
+  config.rs              环境配置与常量
+  db.rs                  SQLite 连接（spawn_blocking 串行访问）、迁移、密钥
+  repo.rs                身份 / 文章 / 文档 / 附件 SQL
+  crdt.rs                yrs 封装（Yjs update v1 编解码与状态重组）
+  realtime.rs            Room / 订阅者 / awareness 缓存 / 防抖持久化 / 事件枚举
+  auth.rs                指纹身份、Owner Cookie、PIN（Argon2）、HMAC 访问令牌、限流
+  routes/                身份、文章与设置、附件与导出、WS/SSE、页面/静态资源路由
+  markdown.rs            Markdown 快照 → 安全 HTML（SEO / 无 JS 首屏）
+  seo.rs                 head/OG/JSON-LD、robots.txt、sitemap.xml、公开页 HTML
+  models.rs / error.rs / state.rs
+migrations/0001_init.sql
+tests/api.rs             后端集成测试（真实 TCP + reqwest + tokio-tungstenite + SSE）
+web/
+  index.html             仅含 `<title>Writer</title>` 与 `<div id="root"></div>` 两个服务端注入标记
+  src/lib/               api / fingerprint / format / realtime provider / toast / theme
+  src/lib/editor/        ProseMirror schema、input rules、Markdown 序列化、spoil 插件、图片 NodeView、CollabEditor
+  src/components/        Svelte 5 组件（Workspace、Header、Toolbar、PresenceBar、Dialogs、Pages…）
+  src/app.css            Tailwind v4 + 全部设计 token、浅/深主题、响应式、动画
+  tests/markdown.test.js 序列化器单测（bun:test）
+scripts/
+  remote.sh              同步到构建机执行命令
+  e2e.mjs                Playwright 端到端 QA
+android/                 Kotlin + Compose Android 客户端（WebView 外壳）
+VERSION                  版本号单一来源（当前 0.0.1-beta.1）
+```
+
+## 已知边界（当前版本有意不做 / 后续可加）
+
+- **单进程**：Room 与防抖持久化 worker 在进程内；不支持多实例水平扩展（单二进制 + SQLite 的目标部署形态）。
+- **缩略图**：前端用 CSS 把原图裁成统一的 68×68 px 方形展示（移动端 58×58）；没有生成独立缩略图文件，也没有对大图做有损重编码。
+- **版本历史**：没有历史版本 / 回滚 / 回收站；Owner 删除文章后不可恢复。
+- **Owner 恢复**：只有 HttpOnly Cookie；无恢复密钥、无多设备 Owner 管理。
+- **公开目录**：没有 `/explore` 列表；公开可收录文章通过 `sitemap.xml` 与分享链接被发现。
+- **代码块高亮**：代码块只做等宽排版，不做语法着色。
+- **PIN 门状态**：停留在 PIN 门页面时，如果 Owner 把文章从私密改回公开或删除了文章，页面不会自动感知；刷新即可得到最新状态（已连接的实时成员会收到广播并自动跳转）。
+- **权限边界**：浏览器指纹仅用于昵称分配，可被伪造；真实权限依赖服务端签发的 HttpOnly Cookie 与随机令牌。
+
+## 安全说明
+
+- 所有 Cookie 均为 `HttpOnly; SameSite=Lax; Path=/`，HTTPS 下加 `Secure`。
+- PIN 使用 Argon2 哈希存储；4 位 PIN 仅为轻量门禁，因此对错误尝试按「文章 + 客户端 IP」限流（5 次 / 10 分钟 → 锁定 10 分钟）；`TRUST_PROXY=true` 时才采信 `X-Forwarded-For`。
+- 私密访问令牌使用 HMAC-SHA256 签名并绑定文章、身份、PIN 版本与过期时间；修改 PIN / 转私密会递增版本使旧令牌失效。
+- 图片按魔数（PNG/JPEG/GIF/WebP）+ 尺寸校验，随机文件名存储于 `DATA_DIR/uploads` 之外不可直接访问；公开文章图片可无 Cookie 读取，私密文章图片校验身份与访问令牌。
+- SEO 首屏只接受本文附件路径的图片和安全协议链接；其余 HTML 一律转义；快照限制 25 万字符。
+- 响应带 CSP（`script-src 'self'`、`connect-src 'self' ws: wss:` 等）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: strict-origin-when-cross-origin`、`Permissions-Policy`。
+- 日志不记录 Cookie、PIN、访问令牌与正文内容。

@@ -1,0 +1,6 @@
+<resources>
+    <color name="paper">#F1ECDF</color>
+    <color name="ink">#211C16</color>
+    <color name="accent">#C25430</color>
+    <color name="ic_launcher_background">#211C16</color>
+</resources>
