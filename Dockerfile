@@ -19,6 +19,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs VERSION ./
 COPY src ./src
 COPY migrations ./migrations
+COPY docs ./docs
 COPY --from=web-build /src/web/dist ./web/dist
 
 RUN cargo build --release --locked
