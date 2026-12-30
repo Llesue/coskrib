@@ -86,7 +86,7 @@ Android 客户端是 Kotlin + Compose 原生外壳 + 系统 WebView：页面直�
 | 图片与灯箱 | 编辑器内右键「上传图片…」，或工具栏图片按钮 / 直接粘贴截图 / 拖入图片；编辑器与 SEO 页统一使用 32×32 px 方形缩略图（`object-fit: cover`，图片右侧留出光标净空）；点击打开灯箱看压缩预览图，支持桌面滚轮以鼠标位置为中心缩放、拖动平移，手机双指捏合以两指中点为中心缩放、单指拖动，带复位按钮与缩放百分比；可下载原图（服务端生成衍生图/去 EXIF/防盗链/隐藏原文件名） |
 | 右键菜单 | 编辑区右键提供查看大图/链接操作、上传图片、加粗、斜体、下划线、删除线、复制为 Markdown/富文本、导入 Markdown；剧透、行内代码、代码块、引用、插入分割线与标题的菜单入口隐藏，功能保留 |
 | 顶部菜单与下载 | 顶部操作区包含实时状态、认领 Owner、大纲（窄屏）、评论、复制链接、主题切换、新建与「⋯」；「⋯」内保留专注模式、高对比度、界面语言、个人设置、下载、成员管理（Owner，带待处理编辑申请数量）、锁定、文章设置、历史版本与删除文章；下载在桌面/宽屏为右侧独立浮动二级菜单（放不下时自动翻到左侧并保持在视口内，一级菜单不增高），手机端为独立二级面板（带返回）；`评论 / 查找文档 / 复制链接` 不再放在更多菜单里。Footer 中间只保留 `COSKRIB · 公开/私密/已锁定 · 隐私说明 · 版本号` 一组居中，右侧只保留字符数；header 贯穿编辑区 + 大纲栏，无大纲时与编辑卡片同宽；文章顶栏始终只显示 `/slug`，不展示域名和端口。手机端文章页顶部未吸顶时完全透明，吸顶后才显示横向铺满屏幕宽度的毛玻璃背景；在线状态只留小头像；有评论时标题栏显示评论徽标并在新评论到达时播放小动画（本人评论与删除不播放） |
-| 版本号与隐私说明 | 编辑卡片下方居中显示「隐私说明 · 版本号」，editor footer 右侧只保留字符数与上传提示；新建页、PIN 门、404、加载页、SEO 页脚与 `/api/health` 均显示版本/隐私入口。`/privacy` 隐私说明页（Rust SSR + SPA 可直接访问）；单一版本来源为仓库根目录 `VERSION`（当前正式版 `0.0.1`），后续开发期使用 `beta.N` 后缀 |
+| 版本号与隐私说明 | 编辑卡片下方居中显示「隐私说明 · 版本号」，editor footer 右侧只保留字符数与上传提示；新建页、PIN 门、404、加载页、SEO 页脚与 `/api/health` 均显示版本/隐私入口。`/privacy` 隐私说明页（Rust SSR + SPA 可直接访问）；单一版本来源为仓库根目录 `VERSION`（当前 `0.0.2`），后续开发期使用 `beta.N` 后缀 |
 | 新建 | `/new` 表单可自定义 URL 或随机生成；任何不存在的单段地址（如 `/newarticle`）显示「创建这篇文章」并成为 Owner；`/main` 初始无主，第一位点击「认领 Owner」的浏览器成为 Owner |
 | 公开 / 私密 | 公开：拿到链接即可查看；未锁定时打开即自动成为成员并可编辑。私密：进入需 4 位数字密码，修改密码或转为私密时立即断开所有非 Owner 实时连接 |
 | 锁定编辑 | 锁定后**已有成员和 Owner**继续实时编辑；**新访客只读**（工具栏禁用、无法写入、仍可下载）；Owner 解锁后，已打开的只读访客会自动升级为成员 |
@@ -111,7 +111,7 @@ Android 客户端是 Kotlin + Compose 原生外壳 + 系统 WebView：页面直�
 
 **Owner 身份**通过创建文章时下发的 HttpOnly Cookie（`wr_o_<articleId>`）识别。可在「文章设置 → Owner 恢复与设备配对」生成一次性恢复码，或在另一台设备配对（Web 端显示二维码，Android 扫码）继承 Owner 身份；已配对设备可在同一面板查看和撤销。
 
-**匿名名字**由浏览器指纹哈希映射，指纹在本机计算，仅哈希发给服务端。相同浏览器配置（如无痕窗口、同型号自动化浏览器）可能得到相同指纹；此时身份 Cookie 仍可区分，但清 Cookie 后会共享同一个 `AnonNNNN`。
+**匿名名字**由浏览器指纹哈希映射，指纹在本机计算，仅哈希发给服务端；指纹只用于分配昵称，不再作为身份凭据。身份由 HMAC 签名的 HttpOnly `wr_id` Cookie 认证：清除 Cookie 会生成新的匿名身份，客户端提交他人的指纹无法恢复已有身份。上传限流为每个身份每 10 分钟 60 次，单篇文章最多 200 个附件 / 256 MB；ZIP 导出最多 100 个附件 / 64 MB。
 
 ## Markdown 方言（导出与 SEO 渲染）
 
@@ -144,7 +144,7 @@ Android 客户端是 Kotlin + Compose 原生外壳 + 系统 WebView：页面直�
 | `APP_SECRET` | 首次启动随机生成并存库 | ≥32 字节的 hex（64 个 hex 字符）；用于私密访问令牌 HMAC。多实例共享数据库时才需要显式设置 |
 | `RUST_LOG` | `writer=info` | tracing 日志过滤 |
 
-健康检查：`GET /api/health` 返回 `{"status":"ok","version":"0.0.1"}`，版本号由仓库根目录 `VERSION` 经 `build.rs` 注入，与前端、SEO 页脚和 Android `versionName` 保持一致。
+健康检查：`GET /api/health` 返回 `{"status":"ok","version":"0.0.2"}`，版本号由仓库根目录 `VERSION` 经 `build.rs` 注入，与前端、SEO 页脚和 Android `versionName` 保持一致。
 
 ### 反向代理提示
 
@@ -173,35 +173,36 @@ Rust 单进程 (Axum)
 
 ### 实时协议要点
 
-- 连接时服务端发送 `sync_state { update: base64 }`（完整 Yjs 状态）与缓存中的 awareness；客户端应用后把自己的完整状态合并回服务端（Yjs update 幂等，天然支持离线/重连补齐）。
-- 客户端发送：`update`（Yjs 增量）、`awareness`（Yjs awareness 二进制，服务端不解析只缓存转发）、`snapshot`（防抖约 420ms 的 Markdown + 纯文本快照，用于导出与 SEO）。
-- 服务端向订阅者推送：`doc_update`、`awareness`、`awareness_remove`、`presence`、`article_updated`、`access_revoked`、`article_deleted`、`error`。
-- 只读/被撤销权限的连接无法提交 `update`/`snapshot`；切换私密或修改 PIN 时服务端向所有非 Owner 连接发送 `access_revoked` 并关闭。
+- 连接时服务端发送 `sync_state { update, generation, stateVector }`（完整 Yjs 状态）与缓存中的 awareness；重连时客户端通过 `?sv=` 带上 state vector，服务端只回缺失的差异，编辑者也只上传本地 state vector 差异（只读客户端不上传）。历史恢复/原生覆盖后若 generation 不匹配，客户端丢弃旧本地 CRDT 状态并重新加载；服务端拒绝旧代际订阅者的 update/snapshot。
+- 客户端发送：`update`（带序号的 Yjs 增量）、`awareness`（y-protocols 二进制，校验并绑定每订阅唯一 client ID）、`snapshot`（单写者，首次改动后 1.8 秒且至少间隔 3 秒：Markdown + 纯文本 + state vector + 序号）与 `pong`。服务端对已应用的编辑回复 `update_ack`（驱动实时保存提示），按 state vector/版本校验快照，只存储非过期快照并回复 `snapshot_ack`；页面隐藏/卸载只在快照变脏时通过 `POST /api/articles/<slug>/snapshot` 刷写，下载前强制刷新最新 HTTP 快照。
+- 服务端向订阅者推送：`sync_state`（含 `snapshotStale`）、`doc_update`、`update_ack`、`awareness`、`awareness_remove`、`presence`（身份去重）、`article_updated`、`comments_updated`、`snapshot_ack`、`snapshot_requested`、`access_granted`、`access_revoked`、`article_deleted`、`identity_banned`、`doc_replaced` 和 `error`。
+- 服务端每 25 秒发送应用层 ping；客户端回复 pong，若 60 秒内没有收到任何服务端消息则强制重连，服务端 70 秒内没收到 pong 则断开。每连接有速率限制（突发 300，持续 100 条/秒）。
+- 只读/被撤销权限的连接无法提交 `update`/`snapshot`/`awareness`；每条消息都重新做原子权限与代际校验，并处理房间关闭/握手竞态。撤销分享链接只踢依赖该令牌的会话；修改 PIN 踢出所有非 Owner（客户端会重新检查访问权限，不再一律跳到 PIN 门）；移除成员发送 `identity_banned`；批准编辑申请发送 `access_granted`。
 - 客户端 WebSocket 断开或 2.2 秒内未连上时，自动打开 SSE 只读同步并在后台按退避重连 WebSocket；恢复后关闭 SSE 并自动恢复编辑。SSE 模式下发送的任何编辑都会被客户端禁用（服务端也不接受）。
 
 ### 数据与持久化
 
-- Yjs 文档状态在内存中由 `yrs` 权威合并；有改动后约 180ms 防抖写回 `documents.state`，文章删除时停止写回。进程被强杀时可能丢失最后不到一秒的编辑；正常关闭/切页前快照已经过 WebSocket 发送。
-- Markdown/纯文本快照即时写入 `documents.content_md/content_text`，同时更新 `articles.updated_at`（sitemap `lastmod` 来源）。
+- Yjs 文档状态在内存中由 `yrs` 权威合并；有改动后约 180ms 防抖写回 `documents.state`（同时持久化 `state_version`）；优雅退出会刷写所有脏房间，无订阅者且空闲 30 分钟的房间会先刷写再淘汰；文章删除时停止写回。
+- Markdown/纯文本快照采用单写者 + 节流，带版本号并通过 state vector 校验（`documents.snapshot_version`），旧快照不会覆盖新内容；自动快照只在状态/版本匹配时捕获。编辑客户端没刷写就断开时，服务端看门狗会向一位在线编辑者发送 `snapshot_requested`，或下个连接在 `sync_state` 看到 `snapshotStale` 后补刷；快照更新 `articles.updated_at`（sitemap `lastmod` 来源）。
 - 超过 24 小时且不再出现在快照 Markdown 中的上传附件会由后台任务清理（启动 2 分钟后首次执行，之后每小时一次）。
 - 删除文章会级联删除文档、成员关系、附件记录并移除对应上传目录。
 
 ## 开发与测试
 
 ```bash
-# 后端格式 / Lint / 单元 + 集成测试（14 个单元测试 + 15 个集成测试，含真实 WebSocket/SSE 协议测试）
+# 后端格式 / Lint / 单元 + 集成测试（22 个单元测试 + 18 个集成测试，含真实 WebSocket/SSE 协议测试）
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 
-# 前端 Lint / 单测 / 生产构建（16 个测试，覆盖 Markdown 序列化与 i18n）
+# 前端 Lint / 单测 / 生产构建（21 个测试，覆盖 Markdown 序列化、i18n 与实时 Provider 状态/代际/心跳行为）
 cd web
 bun run lint
 bun test tests
 bun run build
 ```
 
-端到端浏览器 QA 脚本在 `scripts/e2e.mjs`（Playwright/Chromium，覆盖多客户端实时合并、并发输入、端到端光标/正在输入/5 秒淡出/失焦隐藏、标题与大纲、header 对齐、剧透悬停/点击/5 秒重盖、删除线红色、分割线、右键格式菜单、工具栏/撤销重做、右键与工具栏上传图片、32px 方形缩略图、灯箱、「⋯」菜单下载/锁定/设置、弹窗滚动条与圆角、版本号与隐私说明页、SEO、锁定与解锁升级、私密 PIN、错误 PIN、PIN 轮换、SSE 降级与自动恢复、深色/移动端与删除流程，共 212 个断言，覆盖管理后台登录/文稿管理/回收站恢复/身份搜索/日志筛选/设置校验、文稿地址打开、成员管理与解除封禁、手机评论徽标与新评论动画、系统返回逐层关闭面板、下载二级浮层/面板、弹窗滚动条裁切、加载过渡、远端光标 300ms 动画等）：
+端到端浏览器 QA 脚本在 `scripts/e2e.mjs`（Playwright/Chromium，覆盖多客户端实时合并、并发输入、端到端光标/正在输入/5 秒淡出/失焦隐藏、标题与大纲、header 对齐、剧透悬停/点击/5 秒重盖、删除线红色、分割线、右键格式菜单、工具栏/撤销重做、右键与工具栏上传图片、32px 方形缩略图、灯箱、「⋯」菜单下载/锁定/设置、弹窗滚动条与圆角、版本号与隐私说明页、SEO、锁定与解锁升级、私密 PIN、错误 PIN、PIN 轮换、SSE 降级与自动恢复、深色/移动端与删除流程，共 219 个断言，覆盖管理后台登录/文稿管理/回收站恢复/身份搜索/日志筛选/设置校验、文稿地址打开、成员管理与解除封禁、手机评论徽标与新评论动画、系统返回逐层关闭面板、下载二级浮层/面板、弹窗滚动条裁切、加载过渡、远端光标 300ms 动画、移动端输入法组合期间远端更新缓冲、未加入身份默认显示 `/main` 等）：
 
 ```bash
 # 1. 构建并启动一个使用空 DATA_DIR 的服务（推荐 3000 端口；管理员测试需要配置相同的 token）
@@ -222,9 +223,9 @@ E2E_BASE=http://127.0.0.1:3000 E2E_ADMIN_TOKEN=e2e-admin-token E2E_SHOTS=/tmp/wr
 src/
   main.rs / lib.rs       启动、路由装配、后台清理、衍生物迁移、安全响应头
   config.rs              环境配置与常量（uploads/ 与 .cache/ 路径）
-  db.rs                  SQLite 连接、迁移（0001–0004）、密钥
+  db.rs                  SQLite 连接、迁移（0001–0006）、密钥
   repo.rs                身份 / 文章 / 文档 / 附件 / 成员 SQL
-  crdt.rs                yrs 封装（Yjs update v1 编解码与状态重组）
+  crdt.rs                yrs 封装（Yjs update v1/state vector 编解码与 awareness 校验）
   realtime.rs            Room / 订阅者 / awareness 缓存 / 防抖持久化 / 事件枚举
   auth.rs                指纹身份、Owner Cookie、PIN（Argon2）、HMAC 访问令牌、限流
   routes/                身份、文章、附件与导出、WS/SSE、评论、历史、成员、管理后台、页面路由
@@ -232,7 +233,7 @@ src/
   seo.rs                 head/OG/JSON-LD、robots.txt、sitemap.xml、公开页 HTML
   native_doc.rs / zip.rs 原生快照与 ZIP 导出
   audit.rs / models.rs / error.rs / state.rs
-migrations/0001–0004      初始化、媒体衍生物、协作功能、英文站点默认值
+migrations/0001–0006      初始化、媒体衍生物、协作功能、英文站点默认值、文档代际与快照版本、签名身份/设备字段
 tests/api.rs             后端集成测试（真实 TCP + reqwest + tokio-tungstenite + SSE）
 web/
   index.html             服务端注入标记与 SPA 入口
@@ -244,11 +245,11 @@ web/
 docs/                    架构/部署/API/OpenAPI 与 README 截图
 scripts/
   remote.sh              同步到构建机执行命令
-  e2e.mjs                Playwright 端到端 QA（212 断言）
+  e2e.mjs                Playwright 端到端 QA（219 断言）
   backup.sh / restore.sh SQLite 在线备份与恢复（含 uploads/ 与 .cache/）
 android/                 Kotlin + Compose 原生外壳 + 系统 WebView Android 客户端
 CHANGELOG.md / CHANGELOG.zh-CN.md / release-notes/
-VERSION                  版本号单一来源（当前 0.0.1）
+VERSION                  版本号单一来源（当前 0.0.2）
 ```
 
 ## 已知边界（当前版本有意不做 / 后续可加）

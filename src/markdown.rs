@@ -96,6 +96,30 @@ pub struct RenderedDocument {
     pub first_image: Option<String>,
 }
 
+struct Work {
+    used: usize,
+    limit: usize,
+}
+
+impl Work {
+    fn new(input_chars: usize) -> Self {
+        Self {
+            used: 0,
+            limit: input_chars.saturating_mul(16).saturating_add(4096),
+        }
+    }
+
+    fn tick(&mut self) -> bool {
+        if self.used >= self.limit {
+            return false;
+        }
+        self.used += 1;
+        true
+    }
+}
+
+const MAX_INLINE_DEPTH: usize = 32;
+
 struct Renderer<'a> {
     slug: &'a str,
     first_image: Option<String>,
@@ -122,11 +146,24 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    fn render_inline(&mut self, chars: &[char], allow_images: bool) -> String {
+    fn render_inline(
+        &mut self,
+        chars: &[char],
+        allow_images: bool,
+        depth: usize,
+        work: &mut Work,
+    ) -> String {
+        if depth > MAX_INLINE_DEPTH {
+            return escape_html(&chars.iter().collect::<String>());
+        }
         let mut out = String::new();
         let mut i = 0;
 
         while i < chars.len() {
+            if !work.tick() {
+                out.push_str(&escape_html(&chars[i..].iter().collect::<String>()));
+                break;
+            }
             let ch = chars[i];
 
             if ch == '\\' && i + 1 < chars.len() {
@@ -140,7 +177,7 @@ impl<'a> Renderer<'a> {
                 continue;
             }
             if ch == '`' {
-                if let Some((content, next)) = parse_code_span(chars, i) {
+                if let Some((content, next)) = parse_code_span(chars, i, work) {
                     out.push_str("<code class=\"md-code-inline\">");
                     out.push_str(&escape_html(&content));
                     out.push_str("</code>");
@@ -152,7 +189,7 @@ impl<'a> Renderer<'a> {
                 continue;
             }
             if ch == '!' && allow_images && chars.get(i + 1) == Some(&'[') {
-                if let Some((alt, url, next)) = parse_image(chars, i) {
+                if let Some((alt, url, next)) = parse_image(chars, i, work) {
                     if valid_attachment_url(&url, self.slug) {
                         if self.first_image.is_none() {
                             self.first_image = Some(url.clone());
@@ -173,8 +210,8 @@ impl<'a> Renderer<'a> {
                 }
             }
             if ch == '[' {
-                if let Some((label, url, next)) = parse_link(chars, i) {
-                    let label_html = self.render_inline(&label, false);
+                if let Some((label, url, next)) = parse_link(chars, i, work) {
+                    let label_html = self.render_inline(&label, false, depth + 1, work);
                     if is_safe_link(&url) {
                         out.push_str(&format!(
                             "<a class=\"md-link\" href=\"{}\" target=\"_blank\" rel=\"nofollow ugc noopener noreferrer\">{}</a>",
@@ -196,10 +233,11 @@ impl<'a> Renderer<'a> {
                 let next = chars.get(i + len).copied();
                 let opening_ok = next.map(|ch| !ch.is_whitespace()).unwrap_or(false);
                 if opening_ok {
-                    if let Some(close) = find_closing(chars, i, delim, len) {
+                    if let Some(close) = find_closing(chars, i, delim, len, work) {
                         let inner: String = chars[i + len..close].iter().collect();
                         let inner_chars: Vec<char> = inner.chars().collect();
-                        let inner_html = self.render_inline(&inner_chars, allow_images);
+                        let inner_html =
+                            self.render_inline(&inner_chars, allow_images, depth + 1, work);
                         out.push_str(delim.open_tag());
                         out.push_str(&inner_html);
                         out.push_str(delim.close_tag());
@@ -242,18 +280,27 @@ fn match_delim(chars: &[char], i: usize) -> Option<(Delim, usize)> {
     None
 }
 
-fn find_closing(chars: &[char], opening: usize, delim: Delim, len: usize) -> Option<usize> {
+fn find_closing(
+    chars: &[char],
+    opening: usize,
+    delim: Delim,
+    len: usize,
+    work: &mut Work,
+) -> Option<usize> {
     let marker: Vec<char> = delim.marker().chars().collect();
     let start = opening + len;
     let mut j = start;
     while j + len <= chars.len() {
+        if !work.tick() {
+            return None;
+        }
         let ch = chars[j];
         if ch == '\\' && j + 1 < chars.len() {
             j += 2;
             continue;
         }
         if ch == '`' {
-            if let Some((_, next)) = parse_code_span(chars, j) {
+            if let Some((_, next)) = parse_code_span(chars, j, work) {
                 j = next;
                 continue;
             }
@@ -269,13 +316,16 @@ fn find_closing(chars: &[char], opening: usize, delim: Delim, len: usize) -> Opt
     None
 }
 
-fn parse_code_span(chars: &[char], start: usize) -> Option<(String, usize)> {
+fn parse_code_span(chars: &[char], start: usize, work: &mut Work) -> Option<(String, usize)> {
     // start points at an opening backtick. Serializer escapes inner backslashes
     // and backticks with a backslash, so the span ends at the next unescaped
     // backtick.
     let mut content = String::new();
     let mut j = start + 1;
     while j < chars.len() {
+        if !work.tick() {
+            return None;
+        }
         let ch = chars[j];
         if ch == '\\' && j + 1 < chars.len() {
             content.push(chars[j + 1]);
@@ -291,10 +341,13 @@ fn parse_code_span(chars: &[char], start: usize) -> Option<(String, usize)> {
     None
 }
 
-fn find_closing_bracket(chars: &[char], open: usize) -> Option<usize> {
+fn find_closing_bracket(chars: &[char], open: usize, work: &mut Work) -> Option<usize> {
     let mut depth = 1usize;
     let mut j = open + 1;
     while j < chars.len() {
+        if !work.tick() {
+            return None;
+        }
         let ch = chars[j];
         if ch == '\\' && j + 1 < chars.len() {
             j += 2;
@@ -317,7 +370,7 @@ fn find_closing_bracket(chars: &[char], open: usize) -> Option<usize> {
 
 /// Parses `(url)` starting at `paren` and returns the URL and the index after
 /// the closing parenthesis.
-fn parse_paren_url(chars: &[char], paren: usize) -> Option<(String, usize)> {
+fn parse_paren_url(chars: &[char], paren: usize, work: &mut Work) -> Option<(String, usize)> {
     if chars.get(paren) != Some(&'(') {
         return None;
     }
@@ -325,6 +378,9 @@ fn parse_paren_url(chars: &[char], paren: usize) -> Option<(String, usize)> {
     let mut depth = 1usize;
     let mut url = String::new();
     while j < chars.len() {
+        if !work.tick() {
+            return None;
+        }
         let ch = chars[j];
         if ch == '\\' && j + 1 < chars.len() {
             url.push(chars[j + 1]);
@@ -355,10 +411,13 @@ fn parse_paren_url(chars: &[char], paren: usize) -> Option<(String, usize)> {
     None
 }
 
-fn unescape_plain(chars: &[char]) -> String {
+fn unescape_plain(chars: &[char], work: &mut Work) -> String {
     let mut out = String::new();
     let mut i = 0;
     while i < chars.len() {
+        if !work.tick() {
+            break;
+        }
         if chars[i] == '\\' && i + 1 < chars.len() {
             out.push(chars[i + 1]);
             i += 2;
@@ -370,9 +429,9 @@ fn unescape_plain(chars: &[char]) -> String {
     out
 }
 
-fn parse_link(chars: &[char], start: usize) -> Option<(Vec<char>, String, usize)> {
-    let close = find_closing_bracket(chars, start)?;
-    let (url, next) = parse_paren_url(chars, close + 1)?;
+fn parse_link(chars: &[char], start: usize, work: &mut Work) -> Option<(Vec<char>, String, usize)> {
+    let close = find_closing_bracket(chars, start, work)?;
+    let (url, next) = parse_paren_url(chars, close + 1, work)?;
     let label: Vec<char> = chars[start + 1..close].to_vec();
     if label.is_empty() {
         return None;
@@ -381,13 +440,13 @@ fn parse_link(chars: &[char], start: usize) -> Option<(Vec<char>, String, usize)
 }
 
 /// Parses `![alt](url)` at index `start` (the `!`).
-fn parse_image(chars: &[char], start: usize) -> Option<(String, String, usize)> {
+fn parse_image(chars: &[char], start: usize, work: &mut Work) -> Option<(String, String, usize)> {
     if chars.get(start + 1) != Some(&'[') {
         return None;
     }
-    let close = find_closing_bracket(chars, start + 1)?;
-    let (url, next) = parse_paren_url(chars, close + 1)?;
-    let alt = unescape_plain(&chars[start + 2..close]);
+    let close = find_closing_bracket(chars, start + 1, work)?;
+    let (url, next) = parse_paren_url(chars, close + 1, work)?;
+    let alt = unescape_plain(&chars[start + 2..close], work);
     Some((alt, url, next))
 }
 
@@ -456,6 +515,7 @@ pub fn render_document_html(markdown: &str, slug: &str) -> RenderedDocument {
     let normalized = markdown.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
     let mut renderer = Renderer::new(slug);
+    let mut work = Work::new(normalized.chars().count());
     let mut out = String::new();
     let mut i = 0;
 
@@ -496,7 +556,7 @@ pub fn render_document_html(markdown: &str, slug: &str) -> RenderedDocument {
 
         if let Some((level, text)) = parse_heading(trimmed) {
             let chars: Vec<char> = text.chars().collect();
-            let html = renderer.render_inline(&chars, true);
+            let html = renderer.render_inline(&chars, true, 0, &mut work);
             let tag = format!("h{}", level + 1);
             let id = renderer.next_heading_id(text);
             out.push_str(&format!(
@@ -527,7 +587,7 @@ pub fn render_document_html(markdown: &str, slug: &str) -> RenderedDocument {
             }
             let joined = quoted.join("\n");
             let chars: Vec<char> = joined.chars().collect();
-            let html = renderer.render_inline(&chars, true);
+            let html = renderer.render_inline(&chars, true, 0, &mut work);
             out.push_str("<blockquote class=\"md-quote\">");
             out.push_str(&html);
             out.push_str("</blockquote>");
@@ -556,7 +616,7 @@ pub fn render_document_html(markdown: &str, slug: &str) -> RenderedDocument {
         }
         let joined = paragraph.join("\n");
         let chars: Vec<char> = joined.chars().collect();
-        let html = renderer.render_inline(&chars, true);
+        let html = renderer.render_inline(&chars, true, 0, &mut work);
         out.push_str("<p class=\"md-p\">");
         out.push_str(&html);
         out.push_str("</p>");
@@ -687,5 +747,23 @@ mod tests {
             html("`**x**` and **a `b` c**"),
             "<p class=\"md-p\"><code class=\"md-code-inline\">**x**</code> and <strong>a <code class=\"md-code-inline\">b</code> c</strong></p>"
         );
+    }
+    #[test]
+    fn deeply_nested_markdown_and_brackets_are_bounded() {
+        let mut nested = String::from("a");
+        for _ in 0..20_000 {
+            let mut next = String::with_capacity(nested.len() + 5);
+            next.push('[');
+            next.push_str(&nested);
+            next.push_str("](x)");
+            nested = next;
+        }
+        let rendered = render_document_html(&nested, "test");
+        assert!(!rendered.html.is_empty());
+        assert!(rendered.html.len() < 2_000_000);
+
+        let brackets = "[".repeat(50_000);
+        let rendered = render_document_html(&brackets, "test");
+        assert!(rendered.html.len() >= 50_000);
     }
 }

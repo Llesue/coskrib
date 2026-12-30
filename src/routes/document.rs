@@ -1,4 +1,4 @@
-use crate::auth::{cookie_value, CurrentUser, IDENTITY_COOKIE};
+use crate::auth::{identity_id_from_headers, CurrentUser};
 use crate::config::{MAX_ATTACHMENT_DIMENSION, MAX_ATTACHMENT_PIXELS, MAX_UPLOAD_BYTES};
 use crate::error::{ApiError, ApiResult};
 use crate::models::{AttachmentDto, Identity};
@@ -13,8 +13,10 @@ use chrono::Utc;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use rusqlite::params;
 use serde::Deserialize;
+use serde_json::json;
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // Attachments
@@ -22,6 +24,10 @@ use std::io::Cursor;
 
 const THUMB_SIZE: u32 = 96;
 const PREVIEW_MAX: u32 = 1600;
+const MAX_ATTACHMENTS_PER_ARTICLE: usize = 200;
+const MAX_ARTICLE_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ZIP_ATTACHMENTS: usize = 100;
+const MAX_ZIP_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 
 struct ProcessedImage {
     extension: &'static str,
@@ -210,6 +216,16 @@ pub async fn upload_attachment(
 ) -> ApiResult<Response> {
     let access = state.authorize_edit(&slug, &user, &headers).await?;
     let article = access.article;
+    if let Err(retry_after) =
+        state
+            .rate_limiter
+            .check(&format!("upload:{}", user.id), 60, Duration::from_secs(600))
+    {
+        return Err(
+            ApiError::too_many("rate_limited", "too many uploads, try again later")
+                .with_extra("retryAfterSecs", json!(retry_after)),
+        );
+    }
 
     let mut uploaded: Option<Vec<u8>> = None;
     loop {
@@ -241,7 +257,33 @@ pub async fn upload_attachment(
         return Err(ApiError::bad_request("empty_file", "the image is empty"));
     }
 
-    let processed = process_image(&bytes)?;
+    let article_id_for_quota = article.id.clone();
+    state
+        .db
+        .call(move |conn| {
+            let (count, total): (i64, i64) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM attachments WHERE article_id = ?1",
+                [&article_id_for_quota],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if count as usize >= MAX_ATTACHMENTS_PER_ARTICLE
+                || total as u64 >= MAX_ARTICLE_ATTACHMENT_BYTES
+            {
+                return Err(ApiError::payload_too_large(
+                    "article attachment quota exceeded",
+                ));
+            }
+            Ok(())
+        })
+        .await?;
+    let processed = {
+        let _permit = state
+            .image_semaphore
+            .acquire()
+            .await
+            .map_err(|_| ApiError::internal("image processor unavailable"))?;
+        tokio::task::spawn_blocking(move || process_image(&bytes)).await??
+    };
     let attachment_id = repo::random_hex(8);
     let short_name = format!("image-{}.{}", &attachment_id[..8], processed.extension);
     let storage_key = format!("{}/{}.{}", article.id, attachment_id, processed.extension);
@@ -321,7 +363,7 @@ pub struct MediaQuery {
 /// required for private articles (public media must be fetchable by social
 /// crawlers and search engines without cookies).
 async fn optional_identity(state: &AppState, headers: &HeaderMap) -> Option<Identity> {
-    let id = cookie_value(headers, IDENTITY_COOKIE)?;
+    let id = identity_id_from_headers(&state.secret, headers)?;
     state
         .db
         .call(move |conn| Ok(repo::load_identity(conn, &id)?))
@@ -510,6 +552,12 @@ pub async fn delete_attachment(
                 ));
             }
             if let Some(document) = repo::find_document(conn, &article_id)? {
+                if document.state_version > document.snapshot_version {
+                    return Err(ApiError::conflict(
+                        "attachment_in_use",
+                        "wait for the document snapshot to refresh before deleting uploads",
+                    ));
+                }
                 if document.content_md.contains(&attachment.dto.id) {
                     return Err(ApiError::conflict(
                         "attachment_in_use",
@@ -566,30 +614,30 @@ pub struct ExportQuery {
 
 fn attachment_refs(slug: &str, markdown: &str) -> Vec<String> {
     let prefix = format!("/api/articles/{slug}/attachments/");
-    let bytes = markdown.as_bytes();
     let mut ids = Vec::new();
     let mut search_from = 0usize;
-    while let Some(rel) = markdown[search_from..].find(&prefix) {
+    while search_from < markdown.len() {
+        let Some(rel) = markdown[search_from..].find(&prefix) else {
+            break;
+        };
         let start = search_from + rel + prefix.len();
-        let mut end = start;
-        while end < bytes.len() {
-            let ch = bytes[end] as char;
-            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-                end += 1;
-            } else {
-                break;
-            }
-        }
-        if end > start && end - start <= 64 {
-            let id = markdown[start..end].to_string();
+        let rest = &markdown[start..];
+        let id_len = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
+            .count();
+        if id_len > 0 && id_len <= 64 {
+            let id = rest[..id_len].to_string();
             if !ids.contains(&id) {
                 ids.push(id);
             }
         }
-        search_from = end.max(start + 1);
-        if search_from >= markdown.len() {
-            break;
-        }
+        let advance = if id_len > 0 {
+            id_len
+        } else {
+            rest.chars().next().map(char::len_utf8).unwrap_or(1)
+        };
+        search_from = start + advance;
     }
     ids
 }
@@ -756,18 +804,47 @@ pub async fn export_article(
     let exported_at = Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
 
     if format == "zip" {
+        if let Err(retry_after) =
+            state
+                .rate_limiter
+                .check(&format!("export:{}", user.id), 60, Duration::from_secs(600))
+        {
+            return Err(
+                ApiError::too_many("rate_limited", "too many exports, try again later")
+                    .with_extra("retryAfterSecs", json!(retry_after)),
+            );
+        }
         let refs = attachment_refs(&article.slug, &document.content_md);
+        if refs.len() > MAX_ZIP_ATTACHMENTS {
+            return Err(ApiError::payload_too_large(
+                "too many attachments to export in one archive",
+            ));
+        }
         let article_id = article.id.clone();
         let refs_for_db = refs.clone();
         let attachments = state
             .db
             .call(move |conn| {
-                let mut map: HashMap<String, (String, String)> = HashMap::new();
+                let mut map: HashMap<String, (String, String, u64)> = HashMap::new();
+                let mut total_bytes = 0u64;
                 for id in refs_for_db {
                     if let Some(found) = repo::find_attachment(conn, &article_id, &id, &slug)
                         .map_err(ApiError::from)?
                     {
-                        map.insert(id, (found.dto.filename, found.storage_key));
+                        total_bytes = total_bytes.saturating_add(found.dto.size_bytes as u64);
+                        if total_bytes > MAX_ZIP_TOTAL_BYTES {
+                            return Err(ApiError::payload_too_large(
+                                "export archive exceeds the size limit",
+                            ));
+                        }
+                        map.insert(
+                            id,
+                            (
+                                found.dto.filename,
+                                found.storage_key,
+                                found.dto.size_bytes as u64,
+                            ),
+                        );
                     }
                 }
                 Ok(map)
@@ -776,8 +853,14 @@ pub async fn export_article(
 
         let mut rewritten = document.content_md.clone();
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut exported_bytes = 0u64;
+        let zip_permit = state
+            .zip_semaphore
+            .acquire()
+            .await
+            .map_err(|_| ApiError::internal("export service unavailable"))?;
         for id in &refs {
-            let Some((filename, storage_key)) = attachments.get(id) else {
+            let Some((filename, storage_key, _)) = attachments.get(id) else {
                 continue;
             };
             let Some(file_name) = std::path::Path::new(storage_key).file_name() else {
@@ -788,19 +871,31 @@ pub async fn export_article(
                 Ok(bytes) => bytes,
                 Err(_) => continue,
             };
+            exported_bytes = exported_bytes.saturating_add(bytes.len() as u64);
+            if exported_bytes > MAX_ZIP_TOTAL_BYTES {
+                return Err(ApiError::payload_too_large(
+                    "export archive exceeds the size limit",
+                ));
+            }
             let relative = format!("images/{filename}");
             let full = format!("/api/articles/{}/attachments/{}", article.slug, id);
             rewritten = rewritten.replace(&full, &relative);
             files.push((relative, bytes));
         }
-        let mut zip = crate::zip::ZipWriter::new();
         let markdown_export = export_markdown(&article, &rewritten, &exported_at, lang);
-        zip.add_file(&format!("{}.md", article.slug), markdown_export.as_bytes())
-            .map_err(ApiError::internal)?;
-        for (name, bytes) in files {
-            zip.add_file(&name, &bytes).map_err(ApiError::internal)?;
-        }
-        let archive = zip.finish().map_err(ApiError::internal)?;
+        let archive_name = format!("{}.md", article.slug);
+        let archive = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+            let mut zip = crate::zip::ZipWriter::new();
+            zip.add_file(&archive_name, markdown_export.as_bytes())?;
+            for (name, bytes) in files {
+                zip.add_file(&name, &bytes)?;
+            }
+            zip.finish()
+        })
+        .await
+        .map_err(ApiError::from)?
+        .map_err(ApiError::internal)?;
+        drop(zip_permit);
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/zip")

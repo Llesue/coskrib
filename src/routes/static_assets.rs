@@ -1,4 +1,4 @@
-use crate::auth::{cookie_value, IDENTITY_COOKIE};
+use crate::auth::identity_id_from_headers;
 use crate::models::DocumentRow;
 use crate::repo;
 use crate::seo;
@@ -190,9 +190,12 @@ pub async fn page_handler(
         content_md: String::new(),
         content_text: String::new(),
         updated_at: article.updated_at,
+        generation: 0,
+        snapshot_version: 0,
+        state_version: 0,
     });
     let visitor_key =
-        cookie_value(&headers, IDENTITY_COOKIE).unwrap_or_else(|| addr.ip().to_string());
+        identity_id_from_headers(&state.secret, &headers).unwrap_or_else(|| addr.ip().to_string());
     crate::routes::history::record_visit_for_article(&state, &article, &visitor_key).await;
     let base = seo::base_url(&state, &headers);
     let page = seo::render_public_page(&article, &document, &base);

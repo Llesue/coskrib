@@ -16,6 +16,35 @@ class ShellUtilsTest {
     }
 
     @Test
+    fun imeAwareContentReservesKeyboardOrBottomBar() {
+        assertEquals(720, imeAwareContentHeight(800, 80, 0))
+        assertEquals(720, imeAwareContentHeight(800, 80, 40))
+        assertEquals(500, imeAwareContentHeight(800, 80, 300))
+        assertEquals(0, imeAwareContentHeight(200, 80, 300))
+    }
+
+    @Test
+    fun imeAnimationFreezesWebViewSizeUntilKeyboardSettles() {
+        // Showing: keep full-height layout while the container shrinks.
+        assertEquals(720, imeAwareContentChildHeight(800, 80, 120, 0, 300))
+        assertEquals(500, imeAwareContentChildHeight(800, 80, 300, 0, 300))
+        // Hiding: expand to the final size immediately.
+        assertEquals(720, imeAwareContentChildHeight(800, 80, 120, 300, 0))
+        assertEquals(720, imeAwareContentChildHeight(800, 80, 0, 300, 0))
+        // Resting: match the visible container.
+        assertEquals(520, imeAwareContentChildHeight(800, 80, 280, 280, 280))
+        assertEquals(720, imeAwareContentChildHeight(800, 80, 0, 0, 0))
+    }
+
+    @Test
+    fun identifiesKnownServersForDeepLinkConfirmation() {
+        val servers = listOf(ServerEntry("1", "main", "http://192.0.2.1:3100"))
+        assertTrue(isKnownServer(servers, "http://192.0.2.1:3100/"))
+        assertFalse(isKnownServer(servers, "http://evil.example:3100"))
+        assertFalse(isKnownServer(servers, "not a url"))
+    }
+
+    @Test
     fun comparesOrigins() {
         assertTrue(sameOriginUrls("http://192.0.2.1:3100/a", "http://192.0.2.1:3100/b"))
         assertTrue(sameOriginUrls("https://example.com/a", "https://example.com:443/b"))

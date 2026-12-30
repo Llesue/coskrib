@@ -52,6 +52,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationSource
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -98,11 +100,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -134,6 +138,11 @@ private data class PendingLink(
 
 private data class NavigationRequest(
     val id: Int,
+    val path: String,
+)
+
+private data class PendingServerConfirm(
+    val serverUrl: String,
     val path: String,
 )
 
@@ -187,7 +196,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        WindowCompat.setDecorFitsSystemWindows(window, true)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         store = ServerStore(applicationContext)
         handleIntent(intent)
         setContent {
@@ -305,6 +314,59 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+internal fun imeAwareContentHeight(
+    containerHeightPx: Int,
+    bottomBarHeightPx: Int,
+    imeHeightPx: Int,
+): Int = (containerHeightPx - maxOf(bottomBarHeightPx, imeHeightPx)).coerceAtLeast(0)
+
+internal fun imeAwareContentChildHeight(
+    containerHeightPx: Int,
+    bottomBarHeightPx: Int,
+    currentImePx: Int,
+    sourceImePx: Int,
+    targetImePx: Int,
+): Int {
+    if (targetImePx > sourceImePx && currentImePx < targetImePx) {
+        // IME showing: keep the WebView laid out at its pre-keyboard size while
+        // the container clips it, so Chromium does not reflow every frame.
+        return imeAwareContentHeight(containerHeightPx, bottomBarHeightPx, sourceImePx)
+    }
+    if (targetImePx < sourceImePx && currentImePx > targetImePx) {
+        // IME hiding: lay the WebView out at its final size once so the area
+        // revealed by the sliding keyboard is already painted.
+        return imeAwareContentHeight(containerHeightPx, bottomBarHeightPx, targetImePx)
+    }
+    return imeAwareContentHeight(containerHeightPx, bottomBarHeightPx, currentImePx)
+}
+
+@Composable
+private fun Modifier.imeAwareContent(bottomBarHeightPx: Int): Modifier {
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val imeInsets = WindowInsets.ime
+    val imeSourceInsets = WindowInsets.imeAnimationSource
+    val imeTargetInsets = WindowInsets.imeAnimationTarget
+    return layout { measurable, constraints ->
+        val ime = imeInsets.getBottom(density)
+        val sourceIme = imeSourceInsets.getBottom(density)
+        val targetIme = imeTargetInsets.getBottom(density)
+        val height = imeAwareContentHeight(constraints.maxHeight, bottomBarHeightPx, ime)
+        val childHeight = imeAwareContentChildHeight(
+            constraints.maxHeight,
+            bottomBarHeightPx,
+            ime,
+            sourceIme,
+            targetIme,
+        )
+        val placeable = measurable.measure(
+            constraints.copy(minHeight = 0, maxHeight = childHeight),
+        )
+        layout(constraints.maxWidth, height) {
+            placeable.placeRelative(0, 0)
+        }
+    }
+}
+
 @Composable
 private fun CoskribShell(store: ServerStore, pendingLink: PendingLink?, onConsumeLink: () -> Unit) {
     val servers = remember { mutableStateListOf<ServerEntry>().apply { addAll(store.loadServers()) } }
@@ -319,6 +381,8 @@ private fun CoskribShell(store: ServerStore, pendingLink: PendingLink?, onConsum
     var tabBeforeSettings by remember { mutableStateOf(Tab.HOME) }
     var navCounter by remember { mutableIntStateOf(1) }
     var navRequest by remember { mutableStateOf<NavigationRequest?>(null) }
+    var pendingServerConfirm by remember { mutableStateOf<PendingServerConfirm?>(null) }
+    var bottomBarHeightPx by remember { mutableIntStateOf(0) }
     var webRoute by remember { mutableStateOf("/library") }
     val systemDark = isSystemInDarkTheme()
     var themeMode by remember { mutableStateOf(store.loadThemeMode()) }
@@ -405,13 +469,23 @@ private fun CoskribShell(store: ServerStore, pendingLink: PendingLink?, onConsum
 
     LaunchedEffect(pendingLink) {
         val link = pendingLink ?: return@LaunchedEffect
-        if (!link.serverUrl.isNullOrBlank()) {
-            val entry = store.addOrSelect(link.serverUrl.orEmpty())
-            if (entry != null) {
-                refreshServers(entry.id)
+        val path = link.path?.ifBlank { "/library" } ?: "/library"
+        val rawServer = link.serverUrl?.trim().orEmpty()
+        if (rawServer.isNotEmpty()) {
+            val normalized = normalizeServerUrl(rawServer)
+            if (normalized == null) {
+                onConsumeLink()
+                return@LaunchedEffect
             }
+            val knownServers = store.loadServers()
+            if (!isKnownServer(knownServers, normalized)) {
+                pendingServerConfirm = PendingServerConfirm(normalized, path)
+                onConsumeLink()
+                return@LaunchedEffect
+            }
+            knownServers.firstOrNull { it.url == normalized }?.let { refreshServers(it.id) }
         }
-        openPath(link.path?.ifBlank { "/library" } ?: "/library")
+        openPath(path)
         onConsumeLink()
     }
 
@@ -426,11 +500,6 @@ private fun CoskribShell(store: ServerStore, pendingLink: PendingLink?, onConsum
     }
 
     val appContext = LocalContext.current
-    val density = LocalDensity.current
-    val imeBottomPx = WindowInsets.ime.getBottom(density)
-    val navBottomPx = WindowInsets.navigationBars.getBottom(density)
-    val keyboardVisible = imeBottomPx > 0
-    val imeLiftPx = if (keyboardVisible) imeBottomPx else 0
     LaunchedEffect(webDark) {
         val activity = (appContext as? Activity) ?: return@LaunchedEffect
         val window = activity.window
@@ -478,21 +547,18 @@ private fun CoskribShell(store: ServerStore, pendingLink: PendingLink?, onConsum
                 ),
           ) {
             if (activeServer == null) {
-                SetupScreen(
-                    palette = palette,
-                    store = store,
-                    onReady = { entry -> refreshServers(entry.id); openPath("/library") },
-                    onOpenTarget = { raw -> openTarget(raw) },
-                )
+                Box(Modifier.clipToBounds().imeAwareContent(0).fillMaxSize()) {
+                    SetupScreen(
+                        palette = palette,
+                        store = store,
+                        onReady = { entry -> refreshServers(entry.id); openPath("/library") },
+                        onOpenTarget = { raw -> openTarget(raw) },
+                    )
+                }
             } else {
                 BackHandler(enabled = tab == Tab.SETTINGS) { goTab(tabBeforeSettings) }
-                Column(
-                    Modifier
-                        .fillMaxSize()
-                        .background(palette.bg)
-                        .padding(bottom = with(density) { imeLiftPx.toDp() }),
-                ) {
-                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                Box(Modifier.fillMaxSize()) {
+                    Box(Modifier.clipToBounds().imeAwareContent(bottomBarHeightPx).fillMaxSize()) {
                         key(activeServer.id) {
                             WebContainer(
                                 server = activeServer,
@@ -532,24 +598,55 @@ private fun CoskribShell(store: ServerStore, pendingLink: PendingLink?, onConsum
                             )
                         }
                     }
-                    if (!keyboardVisible) {
-                        BottomNavigationBar(
-                            palette = palette,
-                            selected = tab,
-                            onSelect = { next -> goTab(next) },
-                        )
-                    }
+                    BottomNavigationBar(
+                        palette = palette,
+                        selected = tab,
+                        onSelect = { next -> goTab(next) },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .onSizeChanged { bottomBarHeightPx = it.height },
+                    )
                 }
             }
           }
+        }
+        val confirmServer = pendingServerConfirm
+        if (confirmServer != null) {
+            AlertDialog(
+                onDismissRequest = { pendingServerConfirm = null },
+                title = { Text("添加并打开新服务器？") },
+                text = {
+                    Text("外部链接请求打开尚未添加的服务器：\n${confirmServer.serverUrl}\n\n仅在你信任该地址时继续。")
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val entry = store.addOrSelect(confirmServer.serverUrl)
+                            if (entry != null) {
+                                refreshServers(entry.id)
+                                openPath(confirmServer.path)
+                            }
+                            pendingServerConfirm = null
+                        },
+                    ) { Text("添加并打开") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingServerConfirm = null }) { Text("取消") }
+                },
+            )
         }
     }
 }
 
 @Composable
-private fun BottomNavigationBar(palette: Palette, selected: Tab, onSelect: (Tab) -> Unit) {
+private fun BottomNavigationBar(
+    palette: Palette,
+    selected: Tab,
+    onSelect: (Tab) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .background(palette.surface)
             .border(1.dp, palette.line)

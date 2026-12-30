@@ -1,5 +1,6 @@
 use crate::audit::log_event;
 use crate::auth::{client_ip, CurrentUser};
+use crate::crdt;
 use crate::error::{ApiError, ApiResult};
 use crate::realtime::ServerEvent;
 use crate::repo;
@@ -42,11 +43,12 @@ pub async fn put_native_content(
     }
     let parsed = crate::native_doc::markdown_to_doc(&body.markdown, &article.slug)
         .map_err(|err| ApiError::bad_request("invalid_content", err))?;
+    let new_doc = crdt::doc_from_state(&parsed.state)
+        .map_err(|_| ApiError::internal("failed to decode native document"))?;
     let room = state.ensure_room(&article).await?;
-    let update_b64 = room
-        .replace_doc_from_state(parsed.state.clone())
-        .await
-        .map_err(|_| ApiError::internal("failed to encode native document"))?;
+    let persist_guard = room.persistence_guard().await;
+    let new_generation = room.generation() + 1;
+    let new_version = room.current_version() + 1;
 
     let now = repo::now_secs();
     let article_id = article.id.clone();
@@ -62,14 +64,26 @@ pub async fn put_native_content(
         .call(move |conn| {
             let tx = conn.transaction()?;
             tx.execute(
-                "INSERT INTO documents (article_id, state, content_md, content_text, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO documents (article_id, state, content_md, content_text, updated_at, generation, snapshot_version, state_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(article_id) DO UPDATE SET
                    state = excluded.state,
                    content_md = excluded.content_md,
                    content_text = excluded.content_text,
-                   updated_at = excluded.updated_at",
-                params![article_id, state_bytes, md, text, now],
+                   updated_at = excluded.updated_at,
+                   generation = excluded.generation,
+                   snapshot_version = excluded.snapshot_version,
+                   state_version = excluded.state_version",
+                params![
+                    article_id,
+                    state_bytes,
+                    md,
+                    text,
+                    now,
+                    new_generation as i64,
+                    new_version as i64,
+                    new_version as i64
+                ],
             )?;
             tx.execute(
                 "UPDATE articles SET updated_at = ?1 WHERE id = ?2",
@@ -90,8 +104,16 @@ pub async fn put_native_content(
             Ok(())
         })
         .await?;
+    let update_b64 = room
+        .install_replaced_doc(new_doc, new_generation, new_version)
+        .await
+        .map_err(|_| ApiError::internal("failed to encode native document"))?;
+    drop(persist_guard);
 
-    room.broadcast(ServerEvent::DocReplaced { update: update_b64 });
+    room.broadcast(ServerEvent::DocReplaced {
+        update: update_b64,
+        generation: new_generation,
+    });
     room.broadcast(ServerEvent::ContentSnapshot {
         markdown: parsed.markdown.clone(),
         updated_at: now,

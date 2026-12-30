@@ -315,7 +315,16 @@ try {
   await owner.page.screenshot({ path: path.join(SHOTS, "01-main-collab.png") });
   await typingPromise;
   await member.page.keyboard.press("Control+Home");
-  await sleep(70);
+  await owner.page
+    .waitForFunction(
+      () => {
+        const labelEl = document.querySelector(".remote-cursor-label");
+        const animations = labelEl?.getAnimations?.() ?? [];
+        return animations.some((animation) => animation.effect?.getTiming?.().duration === 300);
+      },
+      { timeout: 2000 },
+    )
+    .catch(() => {});
   const cursorAnimation = await owner.page.evaluate(() => {
     const labelEl = document.querySelector(".remote-cursor-label");
     const animations = labelEl?.getAnimations?.() ?? [];
@@ -750,7 +759,7 @@ try {
   await sleep(1100);
   await owner.page.bringToFront();
   const footerVersion = (await owner.page.locator(".editor-footer .editor-eyebrow .app-version").innerText()).trim();
-  ok(footerVersion === "v0.0.1", "version is shown inside the editor footer (v0.0.1)");
+  ok(footerVersion === "v0.0.2", "version is shown inside the editor footer (v0.0.2)");
   const footerGroupInfo = await owner.page.evaluate(() => {
     const footer = document.querySelector(".editor-footer")?.getBoundingClientRect();
     const eyebrow = document.querySelector(".editor-footer .editor-eyebrow")?.getBoundingClientRect();
@@ -774,7 +783,7 @@ try {
       footerGroupInfo.centeredDelta <= 2 &&
       footerGroupInfo.eyebrowText.includes("COSKRIB") &&
       footerGroupInfo.eyebrowText.includes("隐私说明") &&
-      footerGroupInfo.eyebrowText.includes("v0.0.1") &&
+      footerGroupInfo.eyebrowText.includes("v0.0.2") &&
       !footerGroupInfo.eyebrowText.includes("共享文档") &&
       !footerGroupInfo.eyebrowText.includes("OWNER") &&
       !footerGroupInfo.metaText.includes("右键上传图片") &&
@@ -792,7 +801,7 @@ try {
     privacyRaw.status === 200 &&
       privacyHtml.includes("隐私说明") &&
       privacyHtml.includes("我们处理哪些数据") &&
-      privacyHtml.includes("v0.0.1"),
+      privacyHtml.includes("v0.0.2"),
     "/privacy returns a server-rendered privacy notice with the version",
   );
   const privacyPage = await owner.context.newPage();
@@ -869,9 +878,9 @@ try {
       seoHtml.includes(`data-preview="${originalImgUrl}?variant=preview"`),
     "SEO shell renders attachment thumbnails with preview metadata",
   );
-  ok(seoHtml.includes("v0.0.1") && seoHtml.includes('href="/privacy"'), "SEO shell footer shows the version and privacy link");
+  ok(seoHtml.includes("v0.0.2") && seoHtml.includes('href="/privacy"'), "SEO shell footer shows the version and privacy link");
   const health = await (await fetch(`${BASE}/api/health`)).json();
-  ok(health.status === "ok" && health.version === "0.0.1", "health endpoint reports the matching app version");
+  ok(health.status === "ok" && health.version === "0.0.2", "health endpoint reports the matching app version");
   ok(!seoHtml.includes("undefined") || !seoHtml.includes(">undefined<"), "SEO shell contains no placeholder garbage");
 
   const mediaRes = await fetch(`${BASE}${originalImgUrl}`);
@@ -2003,6 +2012,101 @@ try {
   await adminPage.waitForSelector(".admin-login-form", { timeout: 5000 });
   ok(true, "admin can log out back to the login screen");
   await adminSession.context.close();
+
+  // =========================================================================
+  step("7c. Fresh library defaults to /main; mobile IME composition survives remote deletes");
+  const freshLib = await newSession("fresh-lib", { width: 390, height: 844 }, { screen: { width: 389, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+  await freshLib.page.goto(`${BASE}/library`, { waitUntil: "domcontentloaded" });
+  await freshLib.page.waitForSelector(".library-list", { timeout: 8000 });
+  await sleep(350);
+  const freshLibInfo = await freshLib.page.evaluate(() => ({
+    items: Array.from(document.querySelectorAll(".library-item-slug")).map((el) => el.textContent.trim()),
+    times: document.querySelectorAll(".library-item-time").length,
+  }));
+  ok(
+    freshLibInfo.items.length === 1 && freshLibInfo.items[0] === "/main" && freshLibInfo.times === 0,
+    `fresh library always includes /main without a subtitle (${JSON.stringify(freshLibInfo)})`,
+  );
+  await freshLib.page.locator(".library-item").first().click();
+  await freshLib.page.waitForURL("**/main", { timeout: 5000 });
+  await freshLib.page.waitForSelector(".ProseMirror");
+  ok(true, "default /main entry opens the main document");
+  await freshLib.context.close();
+
+  const createdImeDoc = await owner.page.evaluate(async () => {
+    const res = await fetch("/api/articles", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ slug: "ime-test", visibility: "public" }),
+    });
+    return { status: res.status };
+  });
+  ok(createdImeDoc.status === 201, `IME regression article created (${createdImeDoc.status})`);
+  const imeA = await newSession("ime-a", { width: 390, height: 844 }, { deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+  await imeA.page.goto(`${BASE}/ime-test`, { waitUntil: "domcontentloaded" });
+  await waitShellReady(imeA.page);
+  await waitEditable(imeA.page, true);
+  await imeA.page.locator(".ProseMirror").click();
+  await imeA.page.keyboard.insertText("AAAA BBBB CCCC DDDD EEEE FFFF GGGG HHHH IIII JJJJ");
+  await imeA.page.waitForFunction(() => document.querySelector(".editor-footer")?.innerText.includes("已自动保存"), { timeout: 5000 });
+  const imeB = await newSession("ime-b", { width: 393, height: 844 }, { deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+  await imeB.page.goto(`${BASE}/ime-test`, { waitUntil: "domcontentloaded" });
+  await waitShellReady(imeB.page);
+  await waitEditable(imeB.page, true);
+  await imeA.page.locator(".ProseMirror").click();
+  await imeA.page.keyboard.press("Control+End");
+  await imeB.page.locator(".ProseMirror").click();
+  await imeB.page.keyboard.press("Control+End");
+  await imeB.page.evaluate(() => {
+    window.__imeEvents = [];
+    const pm = document.querySelector(".ProseMirror");
+    pm.addEventListener("compositionstart", () => window.__imeEvents.push("start"));
+    pm.addEventListener("compositionend", (event) => window.__imeEvents.push(`end:${event.data || ""}`));
+  });
+  const imeCdp = await imeB.context.newCDPSession(imeB.page);
+  const imeDelete = (async () => {
+    await sleep(60);
+    for (let i = 0; i < 10; i += 1) {
+      await imeA.page.keyboard.press("Backspace");
+      await sleep(20);
+    }
+  })();
+  await sleep(80);
+  await imeCdp.send("Input.imeSetComposition", { text: "nihao", selectionStart: 5, selectionEnd: 5 });
+  await sleep(500);
+  const midOwnerText = await imeA.page.evaluate(() => document.querySelector(".ProseMirror")?.innerText || "");
+  const midServerDoc = await imeA.page.evaluate(async () => {
+    const res = await fetch("/api/articles/ime-test");
+    return (await res.json()).document;
+  });
+  await sleep(100);
+  await imeCdp.send("Input.insertText", { text: "你好" });
+  await Promise.allSettled([imeDelete]);
+  await sleep(600);
+  const imeBResult = await imeB.page.evaluate(() => ({
+    text: document.querySelector(".ProseMirror")?.innerText || "",
+    active: document.activeElement === document.querySelector(".ProseMirror"),
+    events: window.__imeEvents || [],
+  }));
+  const imeAText = await imeA.page.evaluate(() => document.querySelector(".ProseMirror")?.innerText || "");
+  ok(
+    imeBResult.events.some((event) => event.startsWith("end:")) && imeBResult.active,
+    `mobile IME composition completes and keeps focus during concurrent remote deletions (${JSON.stringify(imeBResult.events)})`,
+  );
+  ok(
+    imeBResult.text.includes("你好") && imeAText.includes("你好"),
+    `composed text survives remote deletes and converges to both clients (${JSON.stringify({ b: imeBResult.text.slice(0, 60), a: imeAText.slice(0, 60) })})`,
+  );
+  ok(
+    !midOwnerText.includes("nihao"),
+    "intermediate IME composition text is not broadcast to peers before compositionend",
+  );
+  ok(
+    !midServerDoc.markdown.includes("nihao") && !midServerDoc.text.includes("nihao"),
+    "long IME composition does not flush intermediate text into persisted Markdown snapshots",
+  );
+  await imeA.context.close();
+  await imeB.context.close();
 
   // =========================================================================
   step("8. Owner deletes the article; everyone is redirected and 404 is served");

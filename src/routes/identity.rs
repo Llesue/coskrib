@@ -1,17 +1,19 @@
-use crate::auth::{cookie_value, identity_cookie, IDENTITY_COOKIE};
+use crate::auth::{client_ip, identity_cookie, identity_id_from_headers};
 use crate::error::{ApiError, ApiResult};
 use crate::models::Identity;
 use crate::repo;
 use crate::routes::append_set_cookie;
 use crate::state::AppState;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use rand::seq::SliceRandom;
+use rand::Rng;
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::json;
+use std::net::SocketAddr;
+use std::time::Duration;
 
 #[derive(Deserialize)]
 pub struct IdentifyBody {
@@ -35,37 +37,57 @@ fn normalize_fingerprint(raw: &str) -> ApiResult<String> {
 }
 
 fn allocate_anon_number(conn: &rusqlite::Connection) -> ApiResult<i64> {
-    let mut stmt = conn.prepare("SELECT anon_number FROM identities")?;
-    let used: std::collections::HashSet<i64> = stmt
-        .query_map([], |row| row.get::<_, i64>(0))?
-        .collect::<Result<_, _>>()?;
-    let mut free: Vec<i64> = (0..10_000)
-        .filter(|number| !used.contains(number))
-        .collect();
-    if free.is_empty() {
-        free = (10_000..100_000)
-            .filter(|number| !used.contains(number))
-            .collect();
-    }
     let mut rng = rand::thread_rng();
-    free.choose(&mut rng)
-        .copied()
-        .ok_or_else(|| ApiError::internal("no anonymous numbers left"))
+    for range in [0..10_000i64, 10_000..100_000i64] {
+        for _ in 0..64 {
+            let number: i64 = rng.gen_range(range.clone());
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM identities WHERE anon_number = ?1",
+                    [number],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Ok(number);
+            }
+        }
+    }
+    let max: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(anon_number), -1) FROM identities",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(max.saturating_add(1))
 }
 
 /// POST /api/identity
 ///
-/// Maps a browser fingerprint hash to a stable `AnonNNNN` number and sets an
-/// HttpOnly identity cookie. Repeating the call with the cookie keeps the same
-/// identity even if the fingerprint changes; clearing cookies falls back to the
-/// fingerprint mapping.
+/// Returns the signed-cookie identity when present, otherwise creates a fresh
+/// `AnonNNNN` identity. The client fingerprint is cosmetic only and is never
+/// accepted as proof of an existing identity.
 pub async fn identify(
     State(state): State<AppState>,
     headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(body): Json<IdentifyBody>,
 ) -> ApiResult<Response> {
     let fingerprint = normalize_fingerprint(&body.fingerprint)?;
-    let cookie_id = cookie_value(&headers, IDENTITY_COOKIE);
+    let signed_cookie_id = identity_id_from_headers(&state.secret, &headers);
+    if signed_cookie_id.is_none() {
+        let ip = client_ip(&headers, Some(ConnectInfo(addr)), state.config.trust_proxy);
+        if let Err(retry_after) =
+            state
+                .rate_limiter
+                .check(&format!("identity:{ip}"), 120, Duration::from_secs(600))
+        {
+            return Err(ApiError::too_many(
+                "rate_limited",
+                "too many new identities from this address, try again later",
+            )
+            .with_extra("retryAfterSecs", json!(retry_after)));
+        }
+    }
     let now = repo::now_secs();
 
     let (identity, should_set_cookie) = state
@@ -73,39 +95,15 @@ pub async fn identify(
         .call(move |conn| {
             let tx = conn.transaction()?;
 
-            if let Some(id) = cookie_id {
+            if let Some(id) = signed_cookie_id {
                 if let Some(identity) = repo::load_identity(&tx, &id)? {
                     tx.execute(
                         "UPDATE identities SET last_seen_at = ?1 WHERE id = ?2",
                         params![now, identity.id],
                     )?;
-                    // Keep the fingerprint mapping fresh for browsers whose
-                    // fingerprint drifted slightly between sessions.
-                    let fp_owner: Option<String> = tx
-                        .query_row(
-                            "SELECT id FROM identities WHERE fingerprint = ?1",
-                            [&fingerprint],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    if fp_owner.is_none() {
-                        tx.execute(
-                            "UPDATE identities SET fingerprint = ?1 WHERE id = ?2",
-                            params![fingerprint, identity.id],
-                        )?;
-                    }
                     tx.commit()?;
                     return Ok((identity, false));
                 }
-            }
-
-            if let Some(identity) = repo::load_identity_by_fingerprint(&tx, &fingerprint)? {
-                tx.execute(
-                    "UPDATE identities SET last_seen_at = ?1 WHERE id = ?2",
-                    params![now, identity.id],
-                )?;
-                tx.commit()?;
-                return Ok((identity, true));
             }
 
             let anon_number = allocate_anon_number(&tx)?;
@@ -138,7 +136,7 @@ pub async fn identify(
     if should_set_cookie {
         append_set_cookie(
             &mut response,
-            identity_cookie(&identity.id, state.config.secure_cookies),
+            identity_cookie(&state.secret, &identity.id, state.config.secure_cookies),
         );
     }
     Ok(response)

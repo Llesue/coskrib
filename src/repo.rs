@@ -229,12 +229,16 @@ fn map_document(row: &Row<'_>) -> rusqlite::Result<DocumentRow> {
         content_md: row.get(1)?,
         content_text: row.get(2)?,
         updated_at: row.get(3)?,
+        generation: row.get(4)?,
+        snapshot_version: row.get(5)?,
+        state_version: row.get(6)?,
     })
 }
 
 pub fn find_document(conn: &Connection, article_id: &str) -> rusqlite::Result<Option<DocumentRow>> {
     conn.query_row(
-        "SELECT state, content_md, content_text, updated_at FROM documents WHERE article_id = ?1",
+        "SELECT state, content_md, content_text, updated_at, generation, snapshot_version, state_version
+         FROM documents WHERE article_id = ?1",
         [article_id],
         map_document,
     )
@@ -252,6 +256,9 @@ pub fn load_document(conn: &Connection, article_id: &str) -> ApiResult<DocumentR
         content_md: String::new(),
         content_text: String::new(),
         updated_at: now,
+        generation: 0,
+        snapshot_version: 0,
+        state_version: 0,
     })
 }
 
@@ -259,37 +266,57 @@ pub fn save_document_state(
     conn: &Connection,
     article_id: &str,
     state: &[u8],
+    state_version: i64,
     now: i64,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO documents (article_id, state, content_md, content_text, updated_at)
-         VALUES (?1, ?2, '', '', ?3)
-         ON CONFLICT(article_id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at",
-        params![article_id, state, now],
+        "INSERT INTO documents (article_id, state, content_md, content_text, updated_at, state_version)
+         VALUES (?1, ?2, '', '', ?3, ?4)
+         ON CONFLICT(article_id) DO UPDATE SET
+           state = excluded.state,
+           updated_at = excluded.updated_at,
+           state_version = MAX(documents.state_version, excluded.state_version)",
+        params![article_id, state, now, state_version],
     )?;
     Ok(())
 }
 
+/// Stores a Markdown/plain-text snapshot only when it is not older than the
+/// last stored snapshot version. Returns true when the snapshot was accepted.
 pub fn save_document_snapshot(
     conn: &Connection,
     article_id: &str,
     markdown: &str,
     text: &str,
+    version: i64,
     now: i64,
-) -> rusqlite::Result<()> {
-    let changed = conn.execute(
-        "UPDATE documents SET content_md = ?1, content_text = ?2, updated_at = ?3
-         WHERE article_id = ?4",
-        params![markdown, text, now, article_id],
+) -> rusqlite::Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let changed = tx.execute(
+        "UPDATE documents
+         SET content_md = ?1, content_text = ?2, updated_at = ?3, snapshot_version = ?4
+         WHERE article_id = ?5 AND snapshot_version <= ?4",
+        params![markdown, text, now, version, article_id],
     )?;
     if changed == 0 {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM documents WHERE article_id = ?1",
+                [article_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        return Ok(false);
     }
-    conn.execute(
+    tx.execute(
         "UPDATE articles SET updated_at = ?1 WHERE id = ?2",
         params![now, article_id],
     )?;
-    Ok(())
+    tx.commit()?;
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -355,10 +382,48 @@ pub fn list_old_attachments(
         "SELECT a.id, a.article_id, a.storage_key, COALESCE(d.content_md, '')
          FROM attachments a
          LEFT JOIN documents d ON d.article_id = a.article_id
-         WHERE a.created_at < ?1",
+         WHERE a.created_at < ?1
+           AND (d.article_id IS NULL OR d.state_version <= d.snapshot_version)",
     )?;
     let rows = stmt.query_map([cutoff], |row| {
         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
     })?;
     rows.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn orphan_attachment_cleanup_skips_stale_documents() {
+        let conn = Connection::open_in_memory().expect("memory db");
+        conn.execute_batch(
+            "CREATE TABLE documents (article_id TEXT PRIMARY KEY, content_md TEXT NOT NULL DEFAULT '',
+                state_version INTEGER NOT NULL DEFAULT 0, snapshot_version INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE attachments (id TEXT PRIMARY KEY, article_id TEXT NOT NULL,
+                storage_key TEXT NOT NULL, created_at INTEGER NOT NULL);",
+        )
+        .expect("schema");
+        conn.execute(
+            "INSERT INTO documents (article_id, content_md, state_version, snapshot_version)
+             VALUES ('a', '', 2, 1)",
+            [],
+        )
+        .expect("doc");
+        conn.execute(
+            "INSERT INTO attachments (id, article_id, storage_key, created_at)
+             VALUES ('att1', 'a', 'a/att1.png', 1)",
+            [],
+        )
+        .expect("att");
+        assert!(list_old_attachments(&conn, 1000).expect("scan").is_empty());
+        conn.execute(
+            "UPDATE documents SET snapshot_version = 2 WHERE article_id = 'a'",
+            [],
+        )
+        .expect("fresh snapshot");
+        assert_eq!(list_old_attachments(&conn, 1000).expect("scan").len(), 1);
+    }
 }

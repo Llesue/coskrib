@@ -43,9 +43,9 @@ fn sign(secret: &[u8; 32], payload: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
-fn session_cookie(secret: &[u8; 32], secure: bool) -> String {
+fn session_cookie(secret: &[u8; 32], token: &str, secure: bool) -> String {
     let expires = crate::repo::now_secs() + ADMIN_SESSION_TTL;
-    let payload = format!("admin:{expires}");
+    let payload = format!("admin:{expires}:{token}");
     let value = format!("{expires}.{}", sign(secret, &payload));
     let mut cookie = format!(
         "{ADMIN_COOKIE}={value}; Path=/; Max-Age={ADMIN_SESSION_TTL}; HttpOnly; SameSite=Strict"
@@ -64,7 +64,7 @@ fn clear_admin_cookie(secure: bool) -> String {
     cookie
 }
 
-fn verify_admin(secret: &[u8; 32], headers: &HeaderMap) -> bool {
+fn verify_admin(secret: &[u8; 32], token: &str, headers: &HeaderMap) -> bool {
     let Some(value) = cookie_value(headers, ADMIN_COOKIE) else {
         return false;
     };
@@ -77,18 +77,18 @@ fn verify_admin(secret: &[u8; 32], headers: &HeaderMap) -> bool {
     if expires <= crate::repo::now_secs() {
         return false;
     }
-    let expected = sign(secret, &format!("admin:{expires}"));
+    let expected = sign(secret, &format!("admin:{expires}:{token}"));
     expected.as_bytes().ct_eq(signature.as_bytes()).into()
 }
 
 fn ensure_admin(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
-    if admin_token().is_none() {
+    let Some(token) = admin_token() else {
         return Err(ApiError::not_found(
             "admin_disabled",
             "admin console is disabled (ADMIN_TOKEN is not configured)",
         ));
-    }
-    if !verify_admin(&state.secret, headers) {
+    };
+    if !verify_admin(&state.secret, &token, headers) {
         return Err(ApiError::unauthorized(
             "admin_auth_required",
             "admin login required",
@@ -172,7 +172,7 @@ pub async fn admin_login(
         let mut response = Json(json!({ "ok": true })).into_response();
         append_cookie(
             &mut response,
-            session_cookie(&state.secret, state.config.secure_cookies),
+            session_cookie(&state.secret, &expected, state.config.secure_cookies),
         );
         return Ok(response);
     }
@@ -874,5 +874,28 @@ pub async fn admin_restore_article(
 fn append_cookie(response: &mut Response, cookie: String) {
     if let Ok(value) = axum::http::HeaderValue::from_str(&cookie) {
         response.headers_mut().append(header::SET_COOKIE, value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn admin_session_is_bound_to_current_token() {
+        let secret = [7u8; 32];
+        let cookie = session_cookie(&secret, "token-a", false);
+        let value = cookie
+            .strip_prefix("wr_admin=")
+            .and_then(|raw| raw.split(';').next())
+            .expect("cookie value");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_str(&format!("wr_admin={value}")).expect("header"),
+        );
+        assert!(verify_admin(&secret, "token-a", &headers));
+        assert!(!verify_admin(&secret, "token-b", &headers));
     }
 }

@@ -16,6 +16,7 @@ use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::net::SocketAddr;
+use std::time::Duration;
 
 fn profile_json(identity: &Identity) -> Value {
     json!({
@@ -136,7 +137,24 @@ pub async fn upload_avatar(
     if bytes.is_empty() {
         return Err(ApiError::bad_request("empty_file", "the image is empty"));
     }
-    let webp = tokio::task::spawn_blocking(move || process_avatar(&bytes)).await??;
+    if let Err(retry_after) =
+        state
+            .rate_limiter
+            .check(&format!("avatar:{}", user.id), 30, Duration::from_secs(600))
+    {
+        return Err(
+            ApiError::too_many("rate_limited", "too many avatar updates, try again later")
+                .with_extra("retryAfterSecs", serde_json::json!(retry_after)),
+        );
+    }
+    let webp = {
+        let _permit = state
+            .image_semaphore
+            .acquire()
+            .await
+            .map_err(|_| ApiError::internal("image processor unavailable"))?;
+        tokio::task::spawn_blocking(move || process_avatar(&bytes)).await??
+    };
     let avatars_dir = state.config.uploads_dir().join("avatars");
     tokio::fs::create_dir_all(&avatars_dir).await?;
     let user_id = user.id.clone();

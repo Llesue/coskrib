@@ -12,6 +12,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
         4,
         include_str!("../migrations/0004_english_site_defaults.sql"),
     ),
+    (5, include_str!("../migrations/0005_collab_hardening.sql")),
+    (6, include_str!("../migrations/0006_identity_security.sql")),
 ];
 
 #[derive(Clone)]

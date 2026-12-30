@@ -50,6 +50,9 @@
 
   const ALLOWED_IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
   const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+  const NATIVE_SHELL = typeof navigator !== "undefined" && /CoskribShell\//.test(navigator.userAgent);
+  const SNAPSHOT_DELAY_MS = 1800;
+  const SNAPSHOT_MIN_INTERVAL_MS = 3000;
 
   let article = $state(untrack(() => ({ ...initial.article })));
   let online = $state(0);
@@ -109,6 +112,8 @@
   let alive = true;
   let navigatingAway = false;
   let snapshotTimer = null;
+  let snapshotDirty = false;
+  let lastSnapshotSentAt = 0;
   let typingTimer = null;
   let idleTimer = null;
   let sseRefreshTimer = null;
@@ -141,7 +146,7 @@
     const value = editable;
     editor?.setEditable(value);
     if (!value) closeContextMenu();
-    updateMobileKeyboard();
+    scheduleMobileKeyboardUpdate();
   });
 
   $effect(() => {
@@ -201,19 +206,53 @@
   }
 
   function flushSnapshot() {
-    if (!editor || !provider) return;
+    if (!snapshotDirty) return true;
+    if (!editor || !provider) return false;
+    if (!provider.canSendEdits() || editor.composing) return false;
     const snapshot = editor.serialize();
-    const sent = provider.sendSnapshot(snapshot.markdown, snapshot.text);
-    if (sent) saveState = "saved";
+    const seq = provider.sendSnapshot(snapshot.markdown, snapshot.text);
+    if (!seq) return false;
+    snapshotDirty = false;
+    lastSnapshotSentAt = Date.now();
+    return true;
   }
 
-  function scheduleSnapshot(delay = 420) {
-    if (snapshotTimer) clearTimeout(snapshotTimer);
-    saveState = "saving";
+  function snapshotPayload() {
+    if (!editor || !provider) return null;
+    const snapshot = editor.serialize();
+    return provider.snapshotPayload(snapshot.markdown, snapshot.text);
+  }
+
+  function flushSnapshotKeepalive() {
+    if (!snapshotDirty || !editable || !provider || !editor || editor.composing) return;
+    const payload = snapshotPayload();
+    if (!payload) return;
+    if (snapshotTimer) {
+      clearTimeout(snapshotTimer);
+      snapshotTimer = null;
+    }
+    snapshotDirty = false;
+    lastSnapshotSentAt = Date.now();
+    api.saveSnapshot(slug, payload, { keepalive: true }).catch(() => {
+      snapshotDirty = true;
+    });
+  }
+
+  function scheduleSnapshot(delay = SNAPSHOT_DELAY_MS) {
+    if (snapshotTimer || !snapshotDirty) return;
+    const wait = Math.max(delay, SNAPSHOT_MIN_INTERVAL_MS - (Date.now() - lastSnapshotSentAt), 0);
     snapshotTimer = setTimeout(() => {
       snapshotTimer = null;
-      flushSnapshot();
-    }, delay);
+      const sent = flushSnapshot();
+      if (!sent && snapshotDirty && editable && !editor?.composing) {
+        scheduleSnapshot(1000);
+      }
+    }, wait);
+  }
+
+  function markSnapshotDirty(delay = SNAPSHOT_DELAY_MS) {
+    snapshotDirty = true;
+    scheduleSnapshot(delay);
   }
 
   function markTyping() {
@@ -236,8 +275,26 @@
 
   function handleLocalChange() {
     if (!alive) return;
+    saveState = "saving";
     markTyping();
-    scheduleSnapshot(420);
+    markSnapshotDirty();
+  }
+
+  function handleUpdateAck() {
+    if (!alive || !provider) return;
+    if (!provider.hasPendingLocalUpdates() && transport.mode === "ws" && transport.synced) {
+      saveState = "saved";
+    }
+  }
+
+  function handleSnapshotStale() {
+    if (!alive || !article.canEdit) return;
+    markSnapshotDirty(300);
+  }
+
+  function handleSnapshotRequested() {
+    if (!alive || !article.canEdit) return;
+    markSnapshotDirty(200);
   }
 
   function handleAwarenessChange() {
@@ -370,12 +427,38 @@
     });
   }
 
-  function handleRevoked() {
+  async function handleRevoked() {
     if (navigatingAway) return;
-    navigatingAway = true;
-    provider?.close();
-    article = { ...article, canEdit: false };
-    onAccessRevoked?.();
+    try {
+      const next = await api.fetchArticle(slug);
+      if (!alive) return;
+      article = next.article;
+      provider?.setCanEdit(next.article.canEdit);
+      provider?.reauthorize();
+      toast.info(t("访问权限已更新"));
+    } catch (err) {
+      if (!alive) return;
+      if (err instanceof ApiError && (err.code === "password_required" || err.code === "identity_required")) {
+        navigatingAway = true;
+        provider?.close();
+        article = { ...article, canEdit: false };
+        onAccessRevoked?.();
+      } else if (err instanceof ApiError && err.code === "banned") {
+        handleBanned();
+      } else if (err instanceof ApiError && err.code === "not_found") {
+        handleDeleted(t("这篇文章已不存在"));
+      } else {
+        toast.error(err?.message || t("刷新文档状态失败"));
+        provider?.reauthorize();
+      }
+    }
+  }
+
+  async function handleAccessGranted() {
+    await refreshArticle({ silent: true });
+    if (alive && article.canEdit) {
+      toast.success(t("编辑申请已通过，现在可以编辑"));
+    }
   }
 
   function handleDeleted(message) {
@@ -433,6 +516,8 @@
         if (!alive || navigatingAway) return;
         if (err instanceof ApiError && (err.code === "password_required" || err.code === "identity_required")) {
           handleRevoked();
+        } else if (err instanceof ApiError && err.code === "banned") {
+          handleBanned();
         } else if (err instanceof ApiError && err.code === "not_found") {
           handleDeleted(t("这篇文章已不存在"));
         } else if (!silent) {
@@ -461,7 +546,7 @@
     if (!alive) return;
     transport = { mode, synced };
     if (mode === "ws" && synced) {
-      scheduleSnapshot(80);
+      if (snapshotDirty) scheduleSnapshot(200);
       if (!restoredPosition) restoreLastPosition();
       if (reconnected) refreshArticle({ silent: true });
     }
@@ -469,16 +554,29 @@
 
   function handleProviderError(event) {
     if (!alive) return;
-    if (isAuthOrGateError(event)) {
+    const code = event?.code || "";
+    if (code === "password_required" || code === "identity_required" || code === "read_only") {
       refreshArticle({ silent: true });
       return;
     }
-    if (event.code === "snapshot_too_large") {
+    if (code === "stale_doc") {
+      window.location.reload();
+      return;
+    }
+    if (code === "snapshot_too_large") {
       toast.error(t("文档内容超出保存上限（25 万字符），导出与 SEO 快照暂未更新"));
-    } else if (event.code === "snapshot_failed") {
+    } else if (code === "snapshot_failed") {
+      snapshotDirty = true;
+      scheduleSnapshot(1000);
       toast.error(t("文档快照保存失败，请检查网络后重试"));
-    } else if (event.code === "sync_failed") {
+    } else if (code === "sync_failed") {
       toast.error(event.message || t("无法应用服务器文档状态"));
+    } else if (code === "update_too_large") {
+      toast.error(t("文档更新过大，未能同步到服务器"));
+    } else if (code === "invalid_update") {
+      toast.error(t("文档更新无效，请刷新页面后重试"));
+    } else if (code === "rate_limited") {
+      toast.error(t("操作过于频繁，请稍后再试"));
     }
   }
 
@@ -527,9 +625,27 @@
   }
 
   async function handleDownload(format) {
-    if (saveState === "saving" && editable) {
-      flushSnapshot();
-      await new Promise((resolve) => setTimeout(resolve, 140));
+    if (editable && provider && editor && !editor.composing) {
+      const payload = snapshotPayload();
+      if (payload) {
+        try {
+          const result = await api.saveSnapshot(slug, payload);
+          if (result?.stored) {
+            snapshotDirty = false;
+            lastSnapshotSentAt = Date.now();
+            if (snapshotTimer) {
+              clearTimeout(snapshotTimer);
+              snapshotTimer = null;
+            }
+          }
+        } catch (err) {
+          if (err instanceof ApiError && err.code === "stale_doc") {
+            window.location.reload();
+            return;
+          }
+          // Export still uses the last persisted snapshot if this fails.
+        }
+      }
     }
     const link = document.createElement("a");
     link.href = api.exportUrl(slug, format, currentLanguage());
@@ -909,19 +1025,33 @@
 
   function updateMobileKeyboard() {
     if (typeof window === "undefined") return;
-    const vv = window.visualViewport;
-    const visualHeight = vv?.height || window.innerHeight;
     const mobile = window.matchMedia("(max-width: 720px)").matches;
-    if (!keyboardBaselineHeight || window.innerWidth !== keyboardBaselineWidth) {
-      keyboardBaselineWidth = window.innerWidth;
-      keyboardBaselineHeight = Math.max(window.innerHeight, visualHeight);
-    }
     const active = document.activeElement;
     const editing =
       mobile &&
       editable &&
       !!active &&
       (!!editorHost?.contains(active) || !!active.closest?.(".mobile-format-dock"));
+    if (NATIVE_SHELL) {
+      // The native shell resizes the WebView once the IME animation settles
+      // (and before it starts hiding), so only the layout viewport is trusted.
+      // visualViewport still changes mid-animation and would toggle the dock.
+      if (!keyboardBaselineHeight || window.innerWidth !== keyboardBaselineWidth) {
+        keyboardBaselineWidth = window.innerWidth;
+        keyboardBaselineHeight = window.innerHeight;
+      }
+      const shrunk = keyboardBaselineHeight - window.innerHeight > 20;
+      if (!shrunk) keyboardBaselineHeight = Math.max(keyboardBaselineHeight, window.innerHeight);
+      mobileKeyboardOpen = editing && shrunk;
+      mobileDockBottom = 0;
+      return;
+    }
+    const vv = window.visualViewport;
+    const visualHeight = vv?.height || window.innerHeight;
+    if (!keyboardBaselineHeight || window.innerWidth !== keyboardBaselineWidth) {
+      keyboardBaselineWidth = window.innerWidth;
+      keyboardBaselineHeight = Math.max(window.innerHeight, visualHeight);
+    }
     const layoutShrunk = keyboardBaselineHeight - window.innerHeight > 90;
     const visualShrunk = keyboardBaselineHeight - visualHeight > 90;
     const keyboard = layoutShrunk || visualShrunk;
@@ -951,11 +1081,19 @@
 
   function handleWindowResize() {
     closeContextMenu();
-    updateMobileKeyboard();
+    scheduleMobileKeyboardUpdate();
   }
 
   function handleOnline() {
-    provider?.kick();
+    provider?.forceReconnect();
+  }
+
+  function handlePageHide() {
+    flushSnapshotKeepalive();
+  }
+
+  function handleVisibilityChange() {
+    if (document.visibilityState === "hidden") flushSnapshotKeepalive();
   }
 
   function handlePasteCapture(event) {
@@ -1155,6 +1293,11 @@
       onLinkRequest: handleLinkRequest,
       onSelectionChange: handleSelectionChange,
       onSlashRequest: handleSlashRequest,
+      onCompositionStart: () => provider?.beginComposition(),
+      onCompositionEnd: () => {
+        provider?.endComposition();
+        if (snapshotDirty) scheduleSnapshot(200);
+      },
     });
     ydoc = editor.ydoc;
     awareness = editor.awareness;
@@ -1184,6 +1327,10 @@
           loadPendingRequests();
         },
         onCommentsUpdated: handleCommentsUpdated,
+        onUpdateAck: handleUpdateAck,
+        onSnapshotStale: handleSnapshotStale,
+        onSnapshotRequested: handleSnapshotRequested,
+        onAccessGranted: handleAccessGranted,
         onAccessRevoked: handleRevoked,
         onArticleDeleted: () => handleDeleted(t("这篇文章已被 Owner 删除")),
         onIdentityBanned: handleBanned,
@@ -1205,11 +1352,15 @@
     window.addEventListener("scroll", handleWindowScroll, true);
     window.addEventListener("resize", handleWindowResize);
     window.addEventListener("online", handleOnline);
+    window.addEventListener("pagehide", handlePageHide);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     editorHost.addEventListener("focusin", scheduleMobileKeyboardUpdate);
     editorHost.addEventListener("focusout", scheduleMobileKeyboardUpdate);
     document.addEventListener("selectionchange", scheduleMobileKeyboardUpdate);
-    window.visualViewport?.addEventListener("resize", updateMobileKeyboard);
-    window.visualViewport?.addEventListener("scroll", updateMobileKeyboard);
+    if (!NATIVE_SHELL) {
+      window.visualViewport?.addEventListener("resize", scheduleMobileKeyboardUpdate);
+      window.visualViewport?.addEventListener("scroll", scheduleMobileKeyboardUpdate);
+    }
     window.addEventListener("focus", handleWindowFocus);
     headerStuck = window.scrollY > 96;
     updateMobileKeyboard();
@@ -1224,8 +1375,12 @@
   });
 
   onDestroy(() => {
+    const hadPendingSnapshot = snapshotTimer !== null || snapshotDirty;
     alive = false;
-    if (snapshotTimer) clearTimeout(snapshotTimer);
+    if (snapshotTimer) {
+      clearTimeout(snapshotTimer);
+      snapshotTimer = null;
+    }
     if (typingTimer) clearTimeout(typingTimer);
     if (idleTimer) clearTimeout(idleTimer);
     if (sseRefreshTimer) clearTimeout(sseRefreshTimer);
@@ -1258,14 +1413,26 @@
     window.removeEventListener("scroll", handleWindowScroll, true);
     window.removeEventListener("resize", handleWindowResize);
     window.removeEventListener("online", handleOnline);
+    window.removeEventListener("pagehide", handlePageHide);
+    document.removeEventListener("visibilitychange", handleVisibilityChange);
     window.removeEventListener("focus", handleWindowFocus);
     editorHost?.removeEventListener("focusin", scheduleMobileKeyboardUpdate);
     editorHost?.removeEventListener("focusout", scheduleMobileKeyboardUpdate);
     document.removeEventListener("selectionchange", scheduleMobileKeyboardUpdate);
     if (keyboardFrame) cancelAnimationFrame(keyboardFrame);
-    window.visualViewport?.removeEventListener("resize", updateMobileKeyboard);
-    window.visualViewport?.removeEventListener("scroll", updateMobileKeyboard);
+    if (!NATIVE_SHELL) {
+      window.visualViewport?.removeEventListener("resize", scheduleMobileKeyboardUpdate);
+      window.visualViewport?.removeEventListener("scroll", scheduleMobileKeyboardUpdate);
+    }
 
+    if (hadPendingSnapshot && snapshotDirty && editable && provider && editor && !editor.composing) {
+      const payload = snapshotPayload();
+      if (payload) {
+        snapshotDirty = false;
+        lastSnapshotSentAt = Date.now();
+        api.saveSnapshot(slug, payload, { keepalive: true }).catch(() => {});
+      }
+    }
     if (awareness) awareness.off("change", handleAwarenessChange);
     // Destroy the editor view before the provider: y-prosemirror's cursor
     // plugin removes its awareness listeners during view.destroy, so the
@@ -1282,7 +1449,7 @@
   });
 </script>
 
-<div class={["page-shell", "workspace-shell", { "focus-mode": focusMode, "keyboard-open": mobileKeyboardOpen }]}>
+<div class={["page-shell", "workspace-shell", { "focus-mode": focusMode, "keyboard-open": mobileKeyboardOpen, "native-shell": NATIVE_SHELL }]}>
   <div class="ambient" aria-hidden="true"></div>
 
   {#if focusMode}
@@ -1731,7 +1898,7 @@
     onchange={handleMarkdownFileInput}
   />
 
-  {#if mobileKeyboardOpen && editable}
+  {#if editable && (NATIVE_SHELL || mobileKeyboardOpen)}
     <div
       class="mobile-format-dock"
       role="toolbar"

@@ -7,7 +7,7 @@ plugins {
 }
 
 val versionFile = rootProject.file("../VERSION")
-val writerVersion = if (versionFile.exists()) versionFile.readText().trim() else "0.0.1"
+val writerVersion = if (versionFile.exists()) versionFile.readText().trim() else "0.0.2"
 
 val keystorePropertiesFile = rootProject.file("keystore.properties")
 val keystoreProperties = Properties().apply {

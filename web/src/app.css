@@ -4211,10 +4211,28 @@ html.dark .seo-sheet {
   }
 
   .workspace-main {
-    padding-bottom: 26px;
+    display: flex;
+    flex-direction: column;
+    padding-bottom: 16px;
   }
 
-  .workspace-shell.keyboard-open .editor-toolbar {
+  .workspace-grid {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: flex-start;
+    flex: 1 0 auto;
+    gap: 0;
+  }
+
+  .workspace-primary {
+    display: flex;
+    flex-direction: column;
+    flex: 1 0 auto;
+    min-height: 0;
+  }
+
+  .workspace-shell.keyboard-open:not(.native-shell) .editor-toolbar {
     display: none;
   }
 
@@ -4223,7 +4241,7 @@ html.dark .seo-sheet {
   }
 
   .mobile-format-dock {
-    display: flex;
+    display: none;
     align-items: center;
     gap: 2px;
     position: fixed;
@@ -4232,12 +4250,15 @@ html.dark .seo-sheet {
     bottom: 0;
     z-index: 64;
     padding: 6px 10px calc(6px + env(safe-area-inset-bottom, 0px));
-    background: color-mix(in srgb, var(--surface) 96%, transparent);
-    backdrop-filter: blur(18px) saturate(1.08);
+    background: var(--surface);
     border-top: 1px solid var(--line-strong);
     box-shadow: 0 -14px 34px -24px rgb(var(--shadow-color) / 0.55);
     overflow-x: auto;
     scrollbar-width: none;
+  }
+
+  .workspace-shell.keyboard-open .mobile-format-dock {
+    display: flex;
   }
 
   .mobile-format-dock::-webkit-scrollbar {
@@ -4258,7 +4279,8 @@ html.dark .seo-sheet {
 
   .editor-sheet {
     border-radius: 20px;
-    min-height: calc(100dvh - 190px);
+    flex: 1 0 auto;
+    min-height: 0;
   }
 
   .editor-toolbar {
@@ -5925,6 +5947,11 @@ html.dark .seo-sheet {
     opacity: 1;
   }
 
+  .native-shell .site-header::before {
+    backdrop-filter: none;
+    background: var(--bg);
+  }
+
   .mobile-back-btn {
     display: inline-flex;
     flex: none;
@@ -6012,8 +6039,13 @@ html.dark .seo-sheet {
     font-size: 9px;
   }
 
-  .workspace-shell.keyboard-open .editor-toolbar {
+  .workspace-shell.keyboard-open:not(.native-shell) .editor-toolbar {
     display: none;
+  }
+
+  .native-shell .editor-toolbar {
+    background: var(--surface);
+    backdrop-filter: none;
   }
 
   .editor-footer {

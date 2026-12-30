@@ -225,6 +225,11 @@ fun hostOnlyName(url: String): String {
     return host.removePrefix("www.")
 }
 
+fun isKnownServer(servers: List<ServerEntry>, rawUrl: String): Boolean {
+    val normalized = normalizeServerUrl(rawUrl) ?: return false
+    return servers.any { it.url == normalized }
+}
+
 fun defaultServerName(url: String): String {
     val uri = runCatching { URI(url) }.getOrNull() ?: return "Coskrib"
     val host = uri.host?.takeIf { !it.isNullOrBlank() }?.removePrefix("www.") ?: return "Coskrib"

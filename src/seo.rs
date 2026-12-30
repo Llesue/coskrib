@@ -184,7 +184,7 @@ pub fn privacy_body() -> String {
         <li><strong>匿名身份</strong>：浏览器在本地计算不可逆指纹哈希，服务端据此分配 <code>AnonNNNN</code> 昵称并写入 HttpOnly 身份 Cookie；指纹只用于昵称，不作为权限凭据。可选择自定义昵称和头像，也可随时切回 <code>AnonNNNN</code>。</li>
         <li><strong>文档与图片</strong>：你输入的文字、上传的图片和修改历史存储在部署者控制的服务端数据库与数据目录中；公开文章内容会被搜索引擎抓取。</li>
         <li><strong>Cookie 与本地存储</strong>：用于身份（<code>wr_id</code>）、Owner 身份、私密文章访问和主题偏好。敏感 Cookie 均为 HttpOnly，不会把登录凭据放入 localStorage。</li>
-        <li><strong>IP 地址与安全日志</strong>：为防止密码暴力尝试、滥用和排查故障，会记录必要的时间、IP 摘要、操作类型与失败次数；日志不记录 Cookie、密码、访问令牌或正文内容。</li>
+        <li><strong>IP 地址与安全日志</strong>：为防止密码暴力尝试、滥用和排查故障，会记录必要的时间、IP 地址、操作类型与失败次数；日志不记录 Cookie、密码、访问令牌或正文内容。</li>
         <li><strong>图片元数据</strong>：上传与下载会清理 EXIF/GPS 等元数据，页面只使用随机附件标识，不暴露原始文件名。</li>
       </ul>
       <h2>数据如何使用</h2>

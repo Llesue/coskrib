@@ -190,4 +190,7 @@ pub struct DocumentRow {
     pub content_md: String,
     pub content_text: String,
     pub updated_at: i64,
+    pub generation: i64,
+    pub snapshot_version: i64,
+    pub state_version: i64,
 }

@@ -304,6 +304,28 @@ async fn ws_send_snapshot(ws: &mut WsStream, markdown: &str, text: &str) {
     .await;
 }
 
+fn awareness_update_b64(client_id: u64, clock: u32, state_json: &str) -> String {
+    fn write_var(out: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                out.push(byte);
+                break;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+    let mut bytes = Vec::new();
+    write_var(&mut bytes, 1);
+    write_var(&mut bytes, client_id);
+    write_var(&mut bytes, clock as u64);
+    let state = state_json.as_bytes();
+    write_var(&mut bytes, state.len() as u64);
+    bytes.extend_from_slice(state);
+    B64.encode(bytes)
+}
+
 struct SseReader {
     response: reqwest::Response,
     buffer: String,
@@ -438,6 +460,10 @@ impl YrsClient {
             .apply_update(update)
             .expect("apply update");
     }
+
+    fn state_vector_b64(&self) -> String {
+        crdt::encode_state_vector_b64(&self.doc)
+    }
 }
 
 fn yrs_doc_from_state(bytes: &[u8]) -> Doc {
@@ -541,32 +567,78 @@ async fn identity_is_stable_and_assigned_from_fingerprint() {
     assert_eq!(body["error"], "identity_required");
 
     let a = Browser::new(&server, &fingerprint_a).await;
-    let (_, first, _) = a
+    let (status, first, _) = a
         .post("/api/identity", json!({ "fingerprint": fingerprint_a }))
         .await;
+    assert_eq!(status, StatusCode::OK);
     let name = first["anonName"].as_str().unwrap().to_string();
     let number = first["anonNumber"].as_i64().unwrap();
     assert!((0..10_000).contains(&number));
     assert_eq!(name, format!("Anon{number:04}"));
 
-    let same_fp = Browser::anonymous(&server);
-    let (status, body, _) = same_fp
-        .post("/api/identity", json!({ "fingerprint": fingerprint_a }))
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["anonName"], name);
-    assert_eq!(body["anonNumber"], number);
-
-    let other = Browser::new(&server, &fingerprint_b).await;
-    let (_, state, _) = other.get("/api/articles/main").await;
-    assert_ne!(state["me"]["anonNumber"], number);
-    assert_ne!(state["me"]["anonName"], name);
-
-    let (status, body, _) = same_fp
+    // With the signed cookie the identity is stable even if the fingerprint changes.
+    let (status, again, _) = a
         .post("/api/identity", json!({ "fingerprint": fingerprint_b }))
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["anonNumber"], number);
+    assert_eq!(again["anonName"], name);
+    assert_eq!(again["anonNumber"], number);
+
+    // Without a session cookie the fingerprint is cosmetic: a fresh identity is issued.
+    let same_fp = Browser::anonymous(&server);
+    let (status, fresh, headers) = same_fp
+        .post("/api/identity", json!({ "fingerprint": fingerprint_a }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(fresh["anonNumber"], number);
+    assert_ne!(fresh["anonName"], name);
+    let set_cookie = headers.get("set-cookie").unwrap().to_str().unwrap();
+    assert!(set_cookie.starts_with("wr_id=v1."));
+    let fresh_number = fresh["anonNumber"].as_i64().unwrap();
+    let (_, kept, _) = same_fp
+        .post("/api/identity", json!({ "fingerprint": fingerprint_b }))
+        .await;
+    assert_eq!(kept["anonNumber"], fresh_number);
+
+    // The raw public identity id is no longer a session credential.
+    let created = a.create_article(json!({ "slug": "identity-audit" })).await;
+    assert_eq!(created["article"]["isOwner"], true);
+    let (_, members, _) = a.get("/api/articles/identity-audit/members").await;
+    let leaked_identity = members["members"][0]["identityId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let raw_client = Client::new();
+    let forged = raw_client
+        .get(format!("{}/api/me/profile", server.base))
+        .header("cookie", format!("wr_id={leaked_identity}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), StatusCode::UNAUTHORIZED);
+    let forged_new = raw_client
+        .post(format!("{}/api/identity", server.base))
+        .header("content-type", "application/json")
+        .header("cookie", format!("wr_id={leaked_identity}"))
+        .body(r#"{"fingerprint":"forged-session-aaaaaaaa"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged_new.status(), StatusCode::OK);
+    let forged_body: Value = forged_new.json().await.unwrap();
+    assert_ne!(forged_body["anonNumber"], number);
+
+    // Comments do not expose the public identity id either.
+    let (status, comment, _) = a
+        .post(
+            "/api/articles/identity-audit/comments",
+            json!({ "body": "hello" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(comment["comment"].get("identityId").is_none());
+    let (_, listed, _) = same_fp.get("/api/articles/identity-audit/comments").await;
+    assert!(listed["comments"][0].get("identityId").is_none());
 
     for bad in [
         "short",
@@ -744,6 +816,21 @@ async fn article_creation_private_rules_and_rate_limit() {
         .await;
     assert_eq!(private["article"]["visibility"], "private");
     assert_eq!(private["article"]["indexable"], false);
+    let diary_id: String = {
+        let conn = rusqlite::Connection::open(server.data_dir.join("writer.db")).unwrap();
+        conn.query_row("SELECT id FROM articles WHERE slug = 'diary'", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    };
+    for _ in 0..12 {
+        server.state.pin_limiter.record_global_failure(&diary_id);
+    }
+    let legitimate = Browser::new(&server, &fp("legitimate-unlock")).await;
+    let (status, body, _) = legitimate
+        .post("/api/articles/diary/unlock", json!({ "pin": "0421" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 
     let (status, state, _) = owner.get("/api/articles/diary").await;
     assert_eq!(status, StatusCode::OK);
@@ -1024,8 +1111,10 @@ async fn realtime_crdt_sync_awareness_snapshot_export_seo_revocation_and_delete(
     let mut owner_doc = YrsClient::new();
     owner_doc.apply_b64(sync["update"].as_str().unwrap());
     assert_eq!(owner_doc.text(), "Hello");
-    // Member receives the presence update caused by the owner's second channel.
-    let _ = ws_event_of_type(&mut member_ws, "presence", WAIT).await;
+    // Member receives the presence update caused by the owner's second channel;
+    // presence counts distinct identities, not connections.
+    let presence = ws_event_of_type(&mut member_ws, "presence", WAIT).await;
+    assert_eq!(presence["online"], 2);
 
     // Owner types " world": member WS and SSE receive the incremental update.
     let update2 = owner_doc.append_update(" world");
@@ -1050,8 +1139,26 @@ async fn realtime_crdt_sync_awareness_snapshot_export_seo_revocation_and_delete(
     let error = ws_event_of_type(&mut owner_ws, "error", WAIT).await;
     assert_eq!(error["code"], "invalid_update");
 
+    // Malformed or spoofed awareness payloads are rejected without relaying.
+    let invalid_awareness = B64.encode(b"awareness-payload");
+    ws_send(
+        &mut member_ws,
+        json!({ "type": "awareness", "clientId": 424242, "update": invalid_awareness }),
+    )
+    .await;
+    let awareness_error = ws_event_of_type(&mut member_ws, "error", WAIT).await;
+    assert_eq!(awareness_error["code"], "invalid_awareness");
+    let mismatched = awareness_update_b64(999, 1, "null");
+    ws_send(
+        &mut member_ws,
+        json!({ "type": "awareness", "clientId": 424242, "update": mismatched }),
+    )
+    .await;
+    let awareness_error = ws_event_of_type(&mut member_ws, "error", WAIT).await;
+    assert_eq!(awareness_error["code"], "invalid_awareness");
+
     // Awareness update relay + cached replay for late joiners + removal on leave.
-    let fake_awareness = B64.encode(b"awareness-payload");
+    let fake_awareness = awareness_update_b64(424242, 1, r#"{"user":{"name":"Member"}}"#);
     ws_send(
         &mut member_ws,
         json!({ "type": "awareness", "clientId": 424242, "update": fake_awareness }),
@@ -1415,6 +1522,83 @@ async fn realtime_crdt_sync_awareness_snapshot_export_seo_revocation_and_delete(
     let html = missing_page.text().await.unwrap();
     assert!(html.contains("这张纸不存在"));
     assert!(!html.contains("Hello world"));
+}
+
+#[tokio::test]
+async fn shutdown_signal_closes_sse_and_websocket() {
+    let server = start_server().await;
+    let owner = Browser::new(&server, &fp("shutdown-owner")).await;
+    let mut ws = owner.connect_ws("/api/articles/main/ws").await;
+    let _ = ws_event_of_type(&mut ws, "sync_state", WAIT).await;
+    let mut sse = owner.sse("/api/articles/main/events").await;
+    let _ = sse.event_of_type("sync_state", WAIT).await;
+
+    let _ = server.state.shutdown.send_replace(true);
+    ws_expect_closed(&mut ws, WAIT).await;
+    sse.expect_closed(WAIT).await;
+}
+
+#[tokio::test]
+async fn malicious_markdown_export_and_stale_attachment_delete_guards() {
+    let server = start_server().await;
+    let owner = Browser::new(&server, &fp("guard-owner")).await;
+    owner.create_article(json!({ "slug": "guard-doc" })).await;
+    let png = sample_png(12, 8);
+    let (status, uploaded) = owner
+        .upload(
+            "/api/articles/guard-doc/attachments",
+            "file",
+            "guard.png",
+            png,
+            "image/png",
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{uploaded}");
+    let attachment_id = uploaded["id"].as_str().unwrap().to_string();
+    let attachment_url = uploaded["url"].as_str().unwrap().to_string();
+
+    // Prefix followed by a non-ASCII character used to panic attachment_refs.
+    let markdown = format!("/api/articles/guard-doc/attachments/中文\n\n![pic]({attachment_url})");
+    let (status, body, _) = owner
+        .post(
+            "/api/articles/guard-doc/snapshot",
+            json!({
+                "markdown": markdown,
+                "text": "中文",
+                "generation": 0
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["stored"], true);
+    let zip = owner
+        .raw_get("/api/articles/guard-doc/export?format=zip")
+        .await;
+    assert_eq!(zip.status(), StatusCode::OK);
+    assert!(zip.bytes().await.unwrap().starts_with(b"PK\x03\x04"));
+    let page = owner.raw_get("/guard-doc").await;
+    assert_eq!(page.status(), StatusCode::OK);
+
+    // A stale document snapshot must block attachment deletion.
+    {
+        let conn = rusqlite::Connection::open(server.data_dir.join("writer.db")).unwrap();
+        conn.execute(
+            "UPDATE documents SET snapshot_version = 0, state_version = 1
+             WHERE article_id = (SELECT id FROM articles WHERE slug = 'guard-doc')",
+            [],
+        )
+        .unwrap();
+    }
+    let (status, body, _) = owner
+        .delete(
+            &format!("/api/articles/guard-doc/attachments/{attachment_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "attachment_in_use");
+    let media = owner.raw_get(&attachment_url).await;
+    assert_eq!(media.status(), StatusCode::OK);
 }
 
 // ---------------------------------------------------------------------------
@@ -2093,6 +2277,8 @@ async fn members_bans_and_edit_requests() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["error"], "owner_only");
 
+    let mut pending_ws = member.connect_ws("/api/articles/team/ws").await;
+    let _ = ws_event_of_type(&mut pending_ws, "sync_state", WAIT).await;
     let (status, _, _) = owner
         .post(
             &format!("/api/articles/team/requests/{member_identity}/approve"),
@@ -2100,6 +2286,9 @@ async fn members_bans_and_edit_requests() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
+    let granted = ws_event_of_type(&mut pending_ws, "access_granted", WAIT).await;
+    assert_eq!(granted["type"], "access_granted");
+    drop(pending_ws);
     let (_, state, _) = member.get("/api/articles/team").await;
     assert_eq!(state["article"]["isMember"], true);
     assert_eq!(state["article"]["canEdit"], true);
@@ -2271,10 +2460,15 @@ async fn recovery_pairing_and_owner_devices() {
     let (status, body, _) = stranger.get("/api/articles/vault/devices").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["error"], "owner_only");
+    let mut device_ws = device.connect_ws("/api/articles/vault/ws").await;
+    let _ = ws_event_of_type(&mut device_ws, "sync_state", WAIT).await;
     let (status, _, _) = owner
         .delete(&format!("/api/articles/vault/devices/{device_id}"), None)
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    let revoked = ws_event_of_type(&mut device_ws, "access_revoked", WAIT).await;
+    assert_eq!(revoked["type"], "access_revoked");
+    ws_expect_closed(&mut device_ws, WAIT).await;
     let (status, body, _) = device.get("/api/articles/vault").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"], "password_required");
@@ -2472,6 +2666,7 @@ async fn share_links_roles_and_comments() {
         .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let comment_id = created["id"].as_str().unwrap().to_string();
+    assert!(created["comment"].get("identityId").is_none());
     let comment_event = ws_event_of_type(&mut owner_ws, "comments_updated", WAIT).await;
     assert_eq!(comment_event["count"], 1);
     assert_eq!(comment_event["added"], true);
@@ -2481,6 +2676,7 @@ async fn share_links_roles_and_comments() {
     assert_eq!(list["comments"].as_array().unwrap().len(), 1);
     assert_eq!(list["comments"][0]["body"], "Looks good");
     assert_eq!(list["comments"][0]["quote"], "intro");
+    assert!(list["comments"][0].get("identityId").is_none());
     assert_eq!(list["comments"][0]["canDelete"], false);
     let (status, deleted, _) = reader
         .delete(
@@ -2527,9 +2723,28 @@ async fn share_links_roles_and_comments() {
         .delete(&format!("/api/articles/shared-doc/shares/{read_id}"), None)
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    let revoked = ws_event_of_type(&mut reader_ws, "access_revoked", WAIT).await;
+    assert_eq!(revoked["type"], "access_revoked");
+    ws_expect_closed(&mut reader_ws, WAIT).await;
     let (status, body, _) = reader.get("/api/articles/shared-doc").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"], "password_required");
+
+    // Rotating the PIN kicks non-owner channels, but a still-valid comment
+    // share link can reconnect immediately.
+    let mut commenter_ws = commenter.connect_ws("/api/articles/shared-doc/ws").await;
+    let _ = ws_event_of_type(&mut commenter_ws, "sync_state", WAIT).await;
+    let (status, _, _) = owner
+        .patch("/api/articles/shared-doc", json!({ "pin": "6666" }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let revoked = ws_event_of_type(&mut commenter_ws, "access_revoked", WAIT).await;
+    assert_eq!(revoked["type"], "access_revoked");
+    ws_expect_closed(&mut commenter_ws, WAIT).await;
+    let mut commenter_ws = commenter.connect_ws("/api/articles/shared-doc/ws").await;
+    let _ = ws_event_of_type(&mut commenter_ws, "sync_state", WAIT).await;
+    drop(commenter_ws);
+
     let (_, shares, _) = owner.get("/api/articles/shared-doc/shares").await;
     assert!(shares["shares"]
         .as_array()
@@ -2552,6 +2767,8 @@ async fn history_snapshots_diff_restore_stats_and_og() {
 
     let mut ws = owner.connect_ws("/api/articles/history-doc/ws").await;
     let sync = ws_event_of_type(&mut ws, "sync_state", WAIT).await;
+    assert!(sync["stateVector"].is_string());
+    let initial_generation = sync["generation"].as_u64().unwrap();
     let mut client = YrsClient::new();
     client.apply_b64(sync["update"].as_str().unwrap());
 
@@ -2643,6 +2860,14 @@ async fn history_snapshots_diff_restore_stats_and_og() {
     assert_eq!(status, StatusCode::OK, "{restored}");
     let replaced = ws_event_of_type(&mut ws, "doc_replaced", WAIT).await;
     assert!(replaced["update"].is_string());
+    let replaced_generation = replaced["generation"].as_u64().unwrap();
+    assert!(replaced_generation > initial_generation);
+    // A subscriber still on the old document generation is rejected instead of
+    // merging stale CRDT history back into the restored document.
+    let stale_update = client.append_update(" resurrected");
+    ws_send(&mut ws, json!({ "type": "update", "update": stale_update })).await;
+    let stale_error = ws_event_of_type(&mut ws, "error", WAIT).await;
+    assert_eq!(stale_error["code"], "stale_doc");
     let (status, state, _) = owner.get("/api/articles/history-doc").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -2663,6 +2888,7 @@ async fn history_snapshots_diff_restore_stats_and_og() {
     }
     let mut fresh_ws = owner.connect_ws("/api/articles/history-doc/ws").await;
     let sync = ws_event_of_type(&mut fresh_ws, "sync_state", WAIT).await;
+    assert_eq!(sync["generation"].as_u64(), Some(replaced_generation));
     let mut fresh_client = YrsClient::new();
     fresh_client.apply_b64(sync["update"].as_str().unwrap());
     assert_eq!(fresh_client.text(), "first version");
@@ -2745,6 +2971,108 @@ async fn history_snapshots_diff_restore_stats_and_og() {
         .await
         .unwrap();
     assert_eq!(hidden_og.status(), StatusCode::NOT_FOUND);
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot acknowledgements, state-vector validation and HTTP pagehide flush
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn snapshot_validation_ack_and_http_flush() {
+    let server = start_server().await;
+    let owner = Browser::new(&server, &fp("snap-owner")).await;
+    owner.create_article(json!({ "slug": "snap-doc" })).await;
+
+    let mut ws = owner.connect_ws("/api/articles/snap-doc/ws").await;
+    let sync = ws_event_of_type(&mut ws, "sync_state", WAIT).await;
+    let generation = sync["generation"].as_u64().unwrap();
+    let initial_sv = sync["stateVector"].as_str().unwrap().to_string();
+    assert_eq!(sync["snapshotStale"], false);
+    let mut client = YrsClient::new();
+    client.apply_b64(sync["update"].as_str().unwrap());
+    let update = client.append_update("fresh");
+    ws_send(
+        &mut ws,
+        json!({ "type": "update", "update": update, "seq": 11 }),
+    )
+    .await;
+    let ack = ws_event_of_type(&mut ws, "update_ack", WAIT).await;
+    assert_eq!(ack["seq"], 11);
+
+    // Until a snapshot is stored, new connections learn that Markdown is stale.
+    let mut stale_ws = owner.connect_ws("/api/articles/snap-doc/ws").await;
+    let stale_sync = ws_event_of_type(&mut stale_ws, "sync_state", WAIT).await;
+    assert_eq!(stale_sync["snapshotStale"], true);
+    drop(stale_ws);
+
+    // A snapshot whose state vector matches the server is stored and acked.
+    let fresh_sv = client.state_vector_b64();
+    ws_send(
+        &mut ws,
+        json!({
+            "type": "snapshot",
+            "markdown": "fresh markdown",
+            "text": "fresh",
+            "stateVector": fresh_sv,
+            "seq": 7
+        }),
+    )
+    .await;
+    let ack = ws_event_of_type(&mut ws, "snapshot_ack", WAIT).await;
+    assert_eq!(ack["seq"], 7);
+    let (_, state, _) = owner.get("/api/articles/snap-doc").await;
+    assert_eq!(state["document"]["markdown"], "fresh markdown");
+    let mut fresh_ws = owner.connect_ws("/api/articles/snap-doc/ws").await;
+    let fresh_sync = ws_event_of_type(&mut fresh_ws, "sync_state", WAIT).await;
+    assert_eq!(fresh_sync["snapshotStale"], false);
+    drop(fresh_ws);
+
+    // An older state vector cannot overwrite the newer Markdown snapshot.
+    ws_send(
+        &mut ws,
+        json!({
+            "type": "snapshot",
+            "markdown": "stale markdown",
+            "text": "stale",
+            "stateVector": initial_sv,
+            "seq": 8
+        }),
+    )
+    .await;
+    let ack = ws_event_of_type(&mut ws, "snapshot_ack", WAIT).await;
+    assert_eq!(ack["seq"], 8);
+    let (_, state, _) = owner.get("/api/articles/snap-doc").await;
+    assert_eq!(state["document"]["markdown"], "fresh markdown");
+
+    // HTTP flush endpoint used by pagehide/visibilitychange.
+    let (status, body, _) = owner
+        .post(
+            "/api/articles/snap-doc/snapshot",
+            json!({
+                "markdown": "http markdown",
+                "text": "http flush",
+                "stateVector": fresh_sv,
+                "generation": generation
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["stored"], true);
+    let (_, state, _) = owner.get("/api/articles/snap-doc").await;
+    assert_eq!(state["document"]["markdown"], "http markdown");
+    let (status, body, _) = owner
+        .post(
+            "/api/articles/snap-doc/snapshot",
+            json!({
+                "markdown": "wrong generation",
+                "text": "wrong",
+                "stateVector": fresh_sv,
+                "generation": generation + 1
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "stale_doc");
 }
 
 // ---------------------------------------------------------------------------

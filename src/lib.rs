@@ -14,7 +14,7 @@ pub mod seo;
 pub mod state;
 pub mod zip;
 
-use crate::auth::PinRateLimiter;
+use crate::auth::{ActionLimiter, PinRateLimiter};
 use crate::config::Config;
 use crate::db::Db;
 use crate::realtime::RoomManager;
@@ -25,6 +25,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,12 +41,17 @@ pub async fn build_state(
     let secret = db
         .call(|conn| crate::db::load_or_create_secret(conn))
         .await?;
+    let (shutdown, _) = tokio::sync::watch::channel(false);
     Ok(AppState {
         db,
         rooms: Arc::new(RoomManager::new()),
         config: Arc::new(config),
         secret,
         pin_limiter: Arc::new(PinRateLimiter::new()),
+        rate_limiter: Arc::new(ActionLimiter::new()),
+        image_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+        zip_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+        shutdown: Arc::new(shutdown),
     })
 }
 
@@ -167,15 +173,32 @@ async fn origin_guard(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
+const ROOM_IDLE_TTL_SECS: u64 = 30 * 60;
+
 /// Periodically removes uploads that are older than 24 hours and no longer
 /// referenced by the document's persisted Markdown snapshot.
 pub fn spawn_background_tasks(state: AppState) {
+    let cleanup_state = state.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(120)).await;
         loop {
-            cleanup_orphan_attachments(&state).await;
-            purge_deleted_articles(&state, repo::now_secs() - 30 * 24 * 60 * 60).await;
+            cleanup_orphan_attachments(&cleanup_state).await;
+            purge_deleted_articles(&cleanup_state, repo::now_secs() - 30 * 24 * 60 * 60).await;
             tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    });
+    let sweep_state = state;
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        loop {
+            let evicted = sweep_state
+                .rooms
+                .sweep_idle(&sweep_state.db, ROOM_IDLE_TTL_SECS)
+                .await;
+            if evicted > 0 {
+                tracing::info!(evicted, "evicted idle document rooms");
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });
 }
@@ -272,20 +295,50 @@ pub async fn purge_deleted_articles(state: &AppState, cutoff: i64) -> usize {
 pub async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let state = build_state(config.clone()).await?;
     spawn_background_tasks(state.clone());
-    let app = build_app(state);
+    let app = build_app(state.clone());
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     let local_addr = listener.local_addr()?;
     tracing::info!(%local_addr, "writer listening on http://{local_addr}");
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
-    Ok(())
+    let mut shutdown_rx = state.shutdown.subscribe();
+    let mut serve = Box::pin(
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            wait_shutdown(&mut shutdown_rx).await;
+        })
+        .into_future(),
+    );
+    let mut signal = Box::pin(shutdown_signal(state.clone()));
+    let result = tokio::select! {
+        result = serve.as_mut() => result,
+        _ = signal.as_mut() => {
+            match tokio::time::timeout(Duration::from_secs(8), serve.as_mut()).await {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::warn!("graceful shutdown timed out; closing remaining connections");
+                    Ok(())
+                }
+            }
+        }
+    };
+    state.rooms.flush_all(&state.db).await;
+    result.map_err(Into::into)
 }
 
-async fn shutdown_signal() {
+async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn shutdown_signal(state: AppState) {
     let ctrl_c = async {
         if let Err(err) = tokio::signal::ctrl_c().await {
             tracing::warn!(error = %err, "failed to listen for Ctrl-C");
@@ -311,4 +364,5 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+    let _ = state.shutdown.send_replace(true);
 }

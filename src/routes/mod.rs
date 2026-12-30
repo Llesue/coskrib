@@ -10,7 +10,7 @@ pub mod native;
 pub mod realtime;
 pub mod static_assets;
 
-use crate::config::{JSON_BODY_LIMIT, UPLOAD_BODY_LIMIT};
+use crate::config::{JSON_BODY_LIMIT, SNAPSHOT_BODY_LIMIT, UPLOAD_BODY_LIMIT};
 use crate::state::AppState;
 use axum::extract::DefaultBodyLimit;
 use axum::http::HeaderValue;
@@ -93,6 +93,10 @@ fn api_routes(prefix: &str) -> Router<AppState> {
         .route(&p("/articles/{slug}/export"), get(document::export_article))
         .route(&p("/articles/{slug}/events"), get(realtime::sse_events))
         .route(&p("/articles/{slug}/ws"), get(realtime::ws_events))
+        .route(
+            &p("/articles/{slug}/snapshot"),
+            post(realtime::post_snapshot).layer(DefaultBodyLimit::max(SNAPSHOT_BODY_LIMIT)),
+        )
         // M3: profile, avatars, "my articles", trash
         .route(
             &p("/me/profile"),

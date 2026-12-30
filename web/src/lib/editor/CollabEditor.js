@@ -88,6 +88,12 @@ export class CollabEditor {
     this.onLinkRequest = options.onLinkRequest;
     this.onSelectionChange = options.onSelectionChange;
     this.onSlashRequest = options.onSlashRequest;
+    this.onCompositionStart = options.onCompositionStart;
+    this.onCompositionEnd = options.onCompositionEnd;
+    this.composing = false;
+    this.awaitingCompositionCommit = false;
+    this.compositionFallbackTimer = null;
+    this.compositionSafetyTimer = null;
     this.searchQuery = "";
     this.searchMatches = [];
     this.searchIndex = -1;
@@ -216,8 +222,12 @@ export class CollabEditor {
         // Moving the caret starts a fresh undo group, so continuous typing
         // followed by a selection + formatting action can be undone separately.
         if (tr.selectionSet && !tr.docChanged) this.stopUndoCapture();
-        this.view.updateState(this.view.state.apply(tr));
+        const nextState = this.view.state.apply(tr);
+        this.view.updateState(nextState);
         this.updateToolbar();
+        if (tr.docChanged && this.awaitingCompositionCommit) {
+          this.finishComposition();
+        }
       },
     });
 
@@ -296,16 +306,77 @@ export class CollabEditor {
     // contenteditable, so explicitly clear the shared cursor on window blur.
     // Remote users then hide this Anon name label until the editor is focused
     // again. (Normal focus changes are already handled by yCursorPlugin.)
+    // Track IME composition so remote Yjs updates can be held until the
+    // local composition commits; otherwise Android WebView aborts typing.
+    this.compositionStartHandler = () => {
+      if (this.destroyed) return;
+      if (this.compositionFallbackTimer !== null) {
+        window.clearTimeout(this.compositionFallbackTimer);
+        this.compositionFallbackTimer = null;
+      }
+      if (this.compositionSafetyTimer !== null) {
+        window.clearTimeout(this.compositionSafetyTimer);
+      }
+      // If a browser/WebView swallows compositionend, do not freeze realtime
+      // sync forever: release the composition gate after a bounded interval.
+      this.compositionSafetyTimer = window.setTimeout(() => {
+        this.compositionSafetyTimer = null;
+        if (this.destroyed) return;
+        if (this.composing || this.awaitingCompositionCommit) this.finishComposition();
+      }, 60000);
+      this.awaitingCompositionCommit = false;
+      this.composing = true;
+      this.onCompositionStart?.();
+    };
+    this.compositionEndHandler = () => {
+      if (this.destroyed) return;
+      this.composing = false;
+      this.awaitingCompositionCommit = true;
+      if (this.compositionFallbackTimer !== null) {
+        window.clearTimeout(this.compositionFallbackTimer);
+      }
+      this.compositionFallbackTimer = window.setTimeout(() => {
+        this.compositionFallbackTimer = null;
+        if (this.destroyed || !this.awaitingCompositionCommit) return;
+        this.finishComposition();
+      }, 120);
+    };
+    this.view.dom.addEventListener("compositionstart", this.compositionStartHandler);
+    this.view.dom.addEventListener("compositionend", this.compositionEndHandler);
+
     this.windowBlurHandler = () => {
       if (this.destroyed) return;
+      if (this.composing) this.finishComposition();
       const local = this.awareness.getLocalState();
       if (local && local.cursor != null) {
         this.awareness.setLocalStateField("cursor", null);
       }
     };
     window.addEventListener("blur", this.windowBlurHandler);
+    this.visibilityHandler = () => {
+      if (this.destroyed) return;
+      if (document.visibilityState === "hidden" && (this.composing || this.awaitingCompositionCommit)) {
+        this.finishComposition();
+      }
+    };
+    document.addEventListener("visibilitychange", this.visibilityHandler);
 
     this.updateToolbar();
+  }
+
+  finishComposition() {
+    const wasPending = this.composing || this.awaitingCompositionCommit;
+    this.composing = false;
+    this.awaitingCompositionCommit = false;
+    if (this.compositionFallbackTimer !== null) {
+      window.clearTimeout(this.compositionFallbackTimer);
+      this.compositionFallbackTimer = null;
+    }
+    if (this.compositionSafetyTimer !== null) {
+      window.clearTimeout(this.compositionSafetyTimer);
+      this.compositionSafetyTimer = null;
+    }
+    if (wasPending) this.onCompositionEnd?.();
   }
 
   stopUndoCapture() {
@@ -813,13 +884,24 @@ export class CollabEditor {
     if (this.destroyed) return;
     this.destroyed = true;
     this.ydoc.off("update", this.docListener);
+    if (this.compositionFallbackTimer !== null) {
+      window.clearTimeout(this.compositionFallbackTimer);
+      this.compositionFallbackTimer = null;
+    }
+    if (this.compositionSafetyTimer !== null) {
+      window.clearTimeout(this.compositionSafetyTimer);
+      this.compositionSafetyTimer = null;
+    }
     window.removeEventListener("blur", this.windowBlurHandler);
+    document.removeEventListener("visibilitychange", this.visibilityHandler);
     if (this.spoilerHideTimers) this.clearSpoilerTimers();
     if (this.view?.dom) {
       this.view.dom.removeEventListener("click", this.spoilerClickHandler);
       this.view.dom.removeEventListener("mouseout", this.spoilerLeaveHandler);
       this.view.dom.removeEventListener("mouseover", this.spoilerEnterHandler);
       this.view.dom.removeEventListener("click", this.linkClickHandler);
+      this.view.dom.removeEventListener("compositionstart", this.compositionStartHandler);
+      this.view.dom.removeEventListener("compositionend", this.compositionEndHandler);
     }
     this.view?.destroy();
     this.awareness.setLocalState(null);

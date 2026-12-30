@@ -28,7 +28,7 @@ async function errorFromResponse(response) {
   return new ApiError(response.status, code, message, retryAfterSecs);
 }
 
-async function request(path, { method = "GET", body, formData } = {}) {
+async function request(path, { method = "GET", body, formData, keepalive = false } = {}) {
   const headers = { Accept: "application/json" };
   let payload;
   if (formData) {
@@ -45,6 +45,7 @@ async function request(path, { method = "GET", body, formData } = {}) {
       headers,
       body: payload,
       credentials: "same-origin",
+      keepalive,
     });
   } catch {
     throw new ApiError(0, "network_error", t("连接不上服务器，请检查网络后重试"));
@@ -79,6 +80,14 @@ export const api = {
 
   fetchArticle(slug) {
     return request(`/api/articles/${enc(slug)}`);
+  },
+
+  saveSnapshot(slug, payload, { keepalive = false } = {}) {
+    return request(`/api/articles/${enc(slug)}/snapshot`, {
+      method: "POST",
+      body: payload,
+      keepalive,
+    });
   },
 
   createArticle(input) {

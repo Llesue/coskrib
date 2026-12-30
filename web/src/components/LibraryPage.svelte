@@ -22,9 +22,17 @@
   let panel = $state("");
   let busySlug = $state("");
 
-  const sortedArticles = $derived(
-    articles.slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)),
-  );
+  const sortedArticles = $derived.by(() => {
+    const list = articles.slice();
+    if (!list.some((item) => item.slug === "main")) {
+      list.push({ slug: "main", updatedAt: 0, unread: false, isDefaultMain: true });
+    }
+    return list.sort((a, b) => {
+      const mainFirst = Number(b.slug === "main") - Number(a.slug === "main");
+      if (mainFirst !== 0) return mainFirst;
+      return (b.updatedAt || 0) - (a.updatedAt || 0);
+    });
+  });
 
   function formatTime(ts) {
     if (!ts) return "";
@@ -285,7 +293,9 @@
                   <span class="library-item-slug">/{item.slug}</span>
                   {#if item.unread}<span class="library-unread" aria-label={t("有新更新")}></span>{/if}
                 </span>
-                <span class="library-item-time">{t("更新于 {time}", { time: formatTime(item.updatedAt) })}</span>
+                {#if !item.isDefaultMain}
+                  <span class="library-item-time">{t("更新于 {time}", { time: formatTime(item.updatedAt) })}</span>
+                {/if}
               </button>
             </li>
           {/each}

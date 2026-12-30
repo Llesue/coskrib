@@ -1,5 +1,6 @@
 use crate::audit::log_event;
 use crate::auth::{client_ip, is_owner_request, visit_hash, CurrentUser};
+use crate::crdt;
 use crate::error::{ApiError, ApiResult};
 use crate::models::Article;
 use crate::realtime::{Room, ServerEvent};
@@ -14,6 +15,7 @@ use axum::Json;
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 const AUTO_SNAPSHOT_INTERVAL_SECS: i64 = 300;
 const MAX_SNAPSHOTS_PER_ARTICLE: i64 = 100;
@@ -106,10 +108,17 @@ async fn insert_snapshot(state: &AppState, snapshot: NewSnapshot) -> ApiResult<i
         .await
 }
 
-/// Called from the WebSocket snapshot handler: stores an automatic snapshot
-/// when the content changed and at least five minutes passed since the last
-/// one (or when the article has no snapshot yet).
-pub async fn maybe_auto_snapshot(state: &AppState, room: &Room, markdown: &str, text: &str) {
+/// Called from the snapshot handlers: stores an automatic snapshot when the
+/// content changed and at least five minutes passed since the last one (or when
+/// the article has no snapshot yet). The document state is only used when the
+/// room is still at `version`, keeping the state and Markdown consistent.
+pub async fn maybe_auto_snapshot(
+    state: &AppState,
+    room: &Arc<Room>,
+    version: u64,
+    markdown: &str,
+    text: &str,
+) {
     let article_id = room.article_id.clone();
     let markdown_for_db = markdown.to_string();
     let text_for_db = text.to_string();
@@ -146,12 +155,8 @@ pub async fn maybe_auto_snapshot(state: &AppState, room: &Room, markdown: &str, 
             return;
         }
     }
-    let state_bytes = match room.current_state_bytes().await {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to encode room state for snapshot");
-            return;
-        }
+    let Some(state_bytes) = room.state_bytes_for_version(version).await else {
+        return;
     };
     let label = if latest.is_none() {
         "初始快照"
@@ -562,10 +567,11 @@ pub async fn restore_snapshot(
     let (_meta, (snapshot_state, snapshot_md, snapshot_text, _created_at, snapshot_label)) =
         snapshot;
     let room = state.ensure_room(&article).await?;
-    let update_b64 = room
-        .replace_doc_from_state(snapshot_state.clone())
-        .await
+    let new_doc = crdt::doc_from_state(&snapshot_state)
         .map_err(|_| ApiError::internal("snapshot state is corrupted"))?;
+    let persist_guard = room.persistence_guard().await;
+    let new_generation = room.generation() + 1;
+    let new_version = room.current_version() + 1;
 
     let now = repo::now_secs();
     let article_id_db = article.id.clone();
@@ -581,14 +587,26 @@ pub async fn restore_snapshot(
         .call(move |conn| {
             let tx = conn.transaction()?;
             tx.execute(
-                "INSERT INTO documents (article_id, state, content_md, content_text, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO documents (article_id, state, content_md, content_text, updated_at, generation, snapshot_version, state_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(article_id) DO UPDATE SET
                    state = excluded.state,
                    content_md = excluded.content_md,
                    content_text = excluded.content_text,
-                   updated_at = excluded.updated_at",
-                params![article_id_db, state_db, md_db, text_db, now],
+                   updated_at = excluded.updated_at,
+                   generation = excluded.generation,
+                   snapshot_version = excluded.snapshot_version,
+                   state_version = excluded.state_version",
+                params![
+                    article_id_db,
+                    state_db,
+                    md_db,
+                    text_db,
+                    now,
+                    new_generation as i64,
+                    new_version as i64,
+                    new_version as i64
+                ],
             )?;
             tx.execute(
                 "UPDATE articles SET updated_at = ?1 WHERE id = ?2",
@@ -609,8 +627,16 @@ pub async fn restore_snapshot(
             Ok(())
         })
         .await?;
+    let update_b64 = room
+        .install_replaced_doc(new_doc, new_generation, new_version)
+        .await
+        .map_err(|_| ApiError::internal("failed to encode restored snapshot"))?;
+    drop(persist_guard);
 
-    room.broadcast(ServerEvent::DocReplaced { update: update_b64 });
+    room.broadcast(ServerEvent::DocReplaced {
+        update: update_b64,
+        generation: new_generation,
+    });
     room.broadcast(ServerEvent::ContentSnapshot {
         markdown: snapshot_md.clone(),
         updated_at: now,

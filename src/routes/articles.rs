@@ -314,16 +314,12 @@ pub async fn unlock_article(
     if let Err(retry_after) = state.pin_limiter.check(&article.id, &client) {
         return Err(pin_blocked_error(retry_after));
     }
-    if let Err(retry_after) = state.pin_limiter.check_global(&article.id) {
-        return Err(pin_blocked_error(retry_after));
-    }
     let Some(pin_hash) = article.pin_hash.clone() else {
         tracing::error!(article_id = %article.id, "private article has no PIN hash");
         return Err(ApiError::internal("private article is misconfigured"));
     };
     if !verify_pin(body.pin, pin_hash).await {
         state.pin_limiter.record_failure(&article.id, &client);
-        state.pin_limiter.record_global_failure(&article.id);
         let _ = state
             .db
             .call({

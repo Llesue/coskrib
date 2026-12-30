@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Coskrib API
-  version: 0.0.1
+  version: 0.0.2
   description: |
     Coskrib（Writer）实时共享文档 API。所有路径同时支持 `/api/v1/...` 稳定别名；
     `/api/...` 保留兼容。除公开读取接口外，大多数接口需要 HttpOnly 身份 Cookie
@@ -180,6 +180,27 @@ paths:
         - { name: format, in: query, schema: { type: string, enum: [md, txt, html, pdf, zip] } }
       responses:
         "200": { description: "export file or archive" }
+  /api/v1/articles/{slug}/snapshot:
+    post:
+      summary: Flush Markdown/plain-text snapshot for page unload (state-vector and generation validated)
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [markdown, text, generation]
+              properties:
+                markdown: { type: string }
+                text: { type: string }
+                stateVector: { type: string }
+                generation: { type: integer }
+      responses:
+        "200": { description: "snapshot flushed or superseded by a newer state" }
+        "403": { description: "read_only or banned" }
+        "409": { description: "stale_doc" }
   /api/v1/articles/{slug}/logs:
     get:
       summary: Owner-scoped recent audit/security logs and PIN upgrade hint

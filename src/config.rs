@@ -11,6 +11,7 @@ pub const ACCESS_COOKIE_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 pub const OWNER_COOKIE_TTL_SECS: i64 = 365 * 24 * 60 * 60;
 pub const IDENTITY_COOKIE_TTL_SECS: i64 = 365 * 24 * 60 * 60;
 pub const JSON_BODY_LIMIT: usize = 64 * 1024;
+pub const SNAPSHOT_BODY_LIMIT: usize = 4 * 1024 * 1024;
 pub const UPLOAD_BODY_LIMIT: usize = MAX_UPLOAD_BYTES + 1024 * 1024;
 
 #[derive(Clone, Debug)]

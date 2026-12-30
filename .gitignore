@@ -22,6 +22,12 @@
 .env.*
 *.secret
 
+# Internal notes / plans (local only)
+/AGENTS.md
+/PLAN.md
+/docs/plans/
+/CONTRIBUTING.md
+
 # Local / QA artifacts (never commit personal screenshots or infra info)
 /screenshots/
 /test-results/

@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 use hmac::{Hmac, Mac};
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -69,10 +69,49 @@ pub fn clear_cookie(name: &str, secure: bool) -> String {
     cookie
 }
 
-pub fn identity_cookie(identity_id: &str, secure: bool) -> String {
+pub fn identity_token(secret: &[u8; 32], identity_id: &str) -> String {
+    let signature = hex::encode(hmac_sign(secret, &format!("identity:v1:{identity_id}")));
+    format!("v1.{identity_id}.{signature}")
+}
+
+/// Returns the signed identity id carried by a `wr_id` cookie, if valid.
+pub fn identity_id_from_cookie(secret: &[u8; 32], raw: &str) -> Option<String> {
+    let mut parts = raw.split('.');
+    if parts.next()? != "v1" {
+        return None;
+    }
+    let identity_id = parts.next()?;
+    let signature = parts.next()?;
+    if parts.next().is_some()
+        || identity_id.is_empty()
+        || identity_id.len() > 64
+        || !identity_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return None;
+    }
+    let Ok(expected) = hex::decode(signature) else {
+        return None;
+    };
+    let actual = hmac_sign(secret, &format!("identity:v1:{identity_id}"));
+    if constant_time_eq(&actual, &expected) {
+        Some(identity_id.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn identity_id_from_headers(secret: &[u8; 32], headers: &HeaderMap) -> Option<String> {
+    cookie_values(headers, IDENTITY_COOKIE)
+        .into_iter()
+        .find_map(|raw| identity_id_from_cookie(secret, &raw))
+}
+
+pub fn identity_cookie(secret: &[u8; 32], identity_id: &str, secure: bool) -> String {
     make_cookie(
         IDENTITY_COOKIE,
-        identity_id,
+        &identity_token(secret, identity_id),
         IDENTITY_COOKIE_TTL_SECS,
         secure,
     )
@@ -196,9 +235,12 @@ pub fn is_owner_request(article: &Article, headers: &HeaderMap) -> bool {
     false
 }
 
-/// Returns the share-link role (`read` or `comment`) carried by a valid share
-/// cookie for this article, if any.
-pub fn share_role_for_request(article: &Article, headers: &HeaderMap) -> Option<String> {
+/// Returns the share-link role (`read` or `comment`) and matching token hash
+/// carried by a valid share cookie for this article, if any.
+pub fn share_access_for_request(
+    article: &Article,
+    headers: &HeaderMap,
+) -> Option<(String, String)> {
     if article.share_tokens.is_empty() {
         return None;
     }
@@ -207,12 +249,18 @@ pub fn share_role_for_request(article: &Article, headers: &HeaderMap) -> Option<
         for share in &article.share_tokens {
             if let Ok(expected) = hex::decode(&share.hash) {
                 if constant_time_eq(&actual, &expected) {
-                    return Some(share.role.clone());
+                    return Some((share.role.clone(), share.hash.clone()));
                 }
             }
         }
     }
     None
+}
+
+/// Returns the share-link role (`read` or `comment`) carried by a valid share
+/// cookie for this article, if any.
+pub fn share_role_for_request(article: &Article, headers: &HeaderMap) -> Option<String> {
+    share_access_for_request(article, headers).map(|(role, _)| role)
 }
 
 /// Stable per-day hashed visitor identifier for public visit stats.
@@ -512,7 +560,55 @@ impl PinRateLimiter {
     }
 }
 
-/// The authenticated browser identity, extracted from the `wr_id` cookie.
+/// Sliding-window action limiter keyed by caller-supplied scope (IP, identity,
+/// article, ...). Distinct from the PIN-specific brute-force limiter.
+#[derive(Default)]
+pub struct ActionLimiter {
+    hits: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+impl ActionLimiter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records one action; returns Err(retry_after_secs) when the limit is hit.
+    pub fn check(&self, key: &str, max: usize, window: Duration) -> Result<(), u64> {
+        let mut guard = match self.hits.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let now = Instant::now();
+        let cutoff = now.checked_sub(window).unwrap_or(now);
+        let entry = guard.entry(key.to_string()).or_default();
+        while entry.front().is_some_and(|instant| *instant <= cutoff) {
+            entry.pop_front();
+        }
+        if entry.len() >= max {
+            let retry = entry
+                .front()
+                .map(|instant| {
+                    window
+                        .saturating_sub(now.duration_since(*instant))
+                        .as_secs()
+                        .max(1)
+                })
+                .unwrap_or(window.as_secs().max(1));
+            return Err(retry);
+        }
+        entry.push_back(now);
+        if guard.len() > 10_000 {
+            guard.retain(|_, hits| {
+                hits.back()
+                    .is_some_and(|instant| now.duration_since(*instant) < window)
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The authenticated browser identity, extracted from a signed `wr_id` cookie
+/// or an `Authorization: Bearer` device token.
 pub struct CurrentUser(pub Identity);
 
 impl FromRequestParts<AppState> for CurrentUser {
@@ -522,7 +618,7 @@ impl FromRequestParts<AppState> for CurrentUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        if let Some(identity_id) = cookie_value(&parts.headers, IDENTITY_COOKIE) {
+        if let Some(identity_id) = identity_id_from_headers(&state.secret, &parts.headers) {
             let identity = state
                 .db
                 .call(move |conn| {
@@ -805,5 +901,34 @@ impl AppState {
             is_member,
             role: "editor".to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_cookie_is_signed_and_rejects_raw_ids() {
+        let secret = [9u8; 32];
+        let token = identity_token(&secret, "abc123");
+        assert_eq!(
+            identity_id_from_cookie(&secret, &token).as_deref(),
+            Some("abc123")
+        );
+        assert!(identity_id_from_cookie(&secret, "abc123").is_none());
+        assert!(identity_id_from_cookie(&[8u8; 32], &token).is_none());
+        assert!(identity_id_from_cookie(&secret, "v1.abc123.deadbeef").is_none());
+    }
+
+    #[test]
+    fn action_limiter_blocks_only_after_limit() {
+        let limiter = ActionLimiter::new();
+        assert!(limiter.check("k", 2, Duration::from_secs(60)).is_ok());
+        assert!(limiter.check("k", 2, Duration::from_secs(60)).is_ok());
+        let retry = limiter.check("k", 2, Duration::from_secs(60));
+        assert!(retry.is_err());
+        assert!(retry.unwrap_err() >= 1);
+        assert!(limiter.check("other", 2, Duration::from_secs(60)).is_ok());
     }
 }

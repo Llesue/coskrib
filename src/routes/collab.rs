@@ -16,6 +16,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use rusqlite::params;
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -169,6 +170,20 @@ pub async fn remove_member(
         .db
         .call(move |conn| {
             let tx = conn.transaction()?;
+            let owns_device: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM article_owners
+                     WHERE article_id = ?1 AND identity_id = ?2 AND revoked_at IS NULL LIMIT 1",
+                    params![article_id, target],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if owns_device.is_some() {
+                return Err(ApiError::forbidden(
+                    "cannot_remove_owner",
+                    "revoke this identity's owner devices instead of removing the member",
+                ));
+            }
             let removed = tx.execute(
                 "DELETE FROM article_members WHERE article_id = ?1 AND identity_id = ?2",
                 params![article_id, target],
@@ -417,6 +432,7 @@ async fn decide_request(
     let ip = client_ip(headers, None, state.config.trust_proxy);
     let now = repo::now_secs();
     let status = if approve { "approved" } else { "rejected" };
+    let article_id_for_notify = article.id.clone();
     state
         .db
         .call(move |conn| {
@@ -499,6 +515,11 @@ async fn decide_request(
             Ok(())
         })
         .await?;
+    if approve {
+        if let Some(room) = state.rooms.get(&article_id_for_notify) {
+            room.notify_identity(target_identity, ServerEvent::AccessGranted);
+        }
+    }
     Ok(Json(
         json!({ "ok": true, "identityId": target_identity, "status": status }),
     ))
@@ -705,14 +726,15 @@ pub async fn recover_owner(
         .call(move |conn| {
             let tx = conn.transaction()?;
             tx.execute(
-                "INSERT INTO article_owners (id, article_id, token_hash, label, created_at, last_seen_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                "INSERT INTO article_owners (id, article_id, token_hash, label, created_at, last_seen_at, identity_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
                 params![
                     device_id_for_db,
                     article_id,
                     owner_token_hash,
                     label,
-                    now
+                    now,
+                    user_id
                 ],
             )?;
             repo::add_member(&tx, &article_id, &user_id, now)?;
@@ -897,14 +919,15 @@ pub async fn exchange_pair_token(
                 return Ok(None);
             }
             tx.execute(
-                "INSERT INTO article_owners (id, article_id, token_hash, label, created_at, last_seen_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                "INSERT INTO article_owners (id, article_id, token_hash, label, created_at, last_seen_at, identity_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
                 params![
                     device_id_db,
                     article.id,
                     new_token_hash,
                     user_agent_label,
-                    now
+                    now,
+                    user_id
                 ],
             )?;
             repo::add_member(&tx, &article.id, &user_id, now)?;
@@ -1033,18 +1056,20 @@ pub async fn revoke_device(
     let actor = user.display_name();
     let ip = client_ip(&headers, None, state.config.trust_proxy);
     let now = repo::now_secs();
-    state
+    let primary_owner_identity = article.owner_identity_id.clone();
+    let (token_hash, identity_to_kick) = state
         .db
         .call(move |conn| {
-            let token_hash: Option<String> = conn
+            let tx = conn.transaction()?;
+            let row: Option<(String, Option<String>)> = tx
                 .query_row(
-                    "SELECT token_hash FROM article_owners
+                    "SELECT token_hash, identity_id FROM article_owners
                      WHERE id = ?1 AND article_id = ?2 AND revoked_at IS NULL",
                     params![device, article_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
-                .ok();
-            let Some(token_hash) = token_hash else {
+                .optional()?;
+            let Some((token_hash, identity_id)) = row else {
                 return Err(ApiError::not_found("device_not_found", "device not found"));
             };
             if matched_hashes.contains(&token_hash) {
@@ -1053,12 +1078,34 @@ pub async fn revoke_device(
                     "you cannot revoke the device you are currently using",
                 ));
             }
-            conn.execute(
+            tx.execute(
                 "UPDATE article_owners SET revoked_at = ?1 WHERE id = ?2 AND article_id = ?3",
                 params![now, device, article_id],
             )?;
+            let mut identity_to_kick = None;
+            if let Some(identity_id) = identity_id {
+                if primary_owner_identity.as_deref() != Some(identity_id.as_str()) {
+                    let other_device: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM article_owners
+                             WHERE article_id = ?1 AND identity_id = ?2 AND revoked_at IS NULL LIMIT 1",
+                            params![article_id, identity_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if other_device.is_none() {
+                        let removed = tx.execute(
+                            "DELETE FROM article_members WHERE article_id = ?1 AND identity_id = ?2",
+                            params![article_id, identity_id],
+                        )?;
+                        if removed > 0 {
+                            identity_to_kick = Some(identity_id);
+                        }
+                    }
+                }
+            }
             log_event(
-                conn,
+                &tx,
                 Some(&article_id),
                 Some(&article_slug),
                 Some(&actor_id),
@@ -1068,9 +1115,16 @@ pub async fn revoke_device(
                 "info",
                 "owner device revoked",
             )?;
-            Ok(())
+            tx.commit()?;
+            Ok((token_hash, identity_to_kick))
         })
         .await?;
+    if let Some(room) = state.rooms.get(&article.id) {
+        room.kick_owner_token(&token_hash, ServerEvent::AccessRevoked);
+        if let Some(identity_id) = identity_to_kick {
+            room.kick_identity(&identity_id, ServerEvent::AccessRevoked);
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1221,22 +1275,32 @@ pub async fn revoke_share_link(
     let actor = user.display_name();
     let ip = client_ip(&headers, None, state.config.trust_proxy);
     let now = repo::now_secs();
-    state
+    let revoked_article_id = article.id.clone();
+    let token_hash = state
         .db
         .call(move |conn| {
-            let changed = conn.execute(
-                "UPDATE share_links SET revoked_at = ?1
-                 WHERE id = ?2 AND article_id = ?3 AND revoked_at IS NULL",
-                params![now, share_id, article_id],
-            )?;
-            if changed == 0 {
+            let tx = conn.transaction()?;
+            let token_hash: Option<String> = tx
+                .query_row(
+                    "SELECT token_hash FROM share_links
+                     WHERE id = ?1 AND article_id = ?2 AND revoked_at IS NULL",
+                    params![share_id, article_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(token_hash) = token_hash else {
                 return Err(ApiError::not_found(
                     "share_not_found",
                     "share link not found",
                 ));
-            }
+            };
+            tx.execute(
+                "UPDATE share_links SET revoked_at = ?1
+                 WHERE id = ?2 AND article_id = ?3 AND revoked_at IS NULL",
+                params![now, share_id, article_id],
+            )?;
             log_event(
-                conn,
+                &tx,
                 Some(&article_id),
                 Some(&article_slug),
                 Some(&actor_id),
@@ -1246,9 +1310,13 @@ pub async fn revoke_share_link(
                 "info",
                 "share link revoked",
             )?;
-            Ok(())
+            tx.commit()?;
+            Ok(token_hash)
         })
         .await?;
+    if let Some(room) = state.rooms.get(&revoked_article_id) {
+        room.kick_share_token(&token_hash, ServerEvent::AccessRevoked);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1368,7 +1436,6 @@ fn comment_json(
     let own = identity_id == user.id;
     Ok(json!({
         "id": id,
-        "identityId": identity_id.clone(),
         "author": {
             "anonName": anon_name(anon_number.unwrap_or(0)),
             "nickname": nickname,
@@ -1506,7 +1573,6 @@ pub async fn create_comment(
     }
     let comment = json!({
         "id": comment_id,
-        "identityId": user.id,
         "author": {
             "anonName": user.anon_name(),
             "nickname": user.nickname,
