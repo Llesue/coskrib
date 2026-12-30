@@ -1,36 +1,38 @@
 # Coskrib
 
-![Coskrib 网页端与 Android 客户端](docs/screenshot.png)
+[English](README.md) | [Chinese README](README.zh-CN.md)
 
-一张实时的共享纸：多人同时编辑**同一篇文档**（Google Docs 式所见即所得），带标题 H1–H3 与侧边大纲、匿名身份 `AnonNNNN`、实时光标与在线状态、统一的方形图片缩略图 / 灯箱、Owner / 公开私密 / 4 位密码 / 锁定编辑、Markdown / 纯文本导出，以及由 Rust 直出的 SEO 首屏。Android 客户端使用 Kotlin + Jetpack Compose 原生外壳 + 系统 WebView 加载 Web 版完整界面与 Yjs WebSocket 协作（一套界面，双端一致）。
+![Coskrib web and mobile clients](docs/screenshot.png)
 
-- **单个 Rust 二进制**：HTTP API、WebSocket/SSE、SQLite 持久化、Yjs 权威合并、SEO 页面、静态资源全部在 `writer` 一个进程里；运行时不依赖 Node。
-- **纯 JavaScript 前端**：Svelte 5 + Bits UI（headless、无样式、可访问）+ Tailwind CSS v4 + Vite + ProseMirror + Yjs；仓库内没有 TypeScript 代码、没有 `tsconfig`。
-- **实时协作**：Yjs（浏览器）↔ `yrs`（Rust 服务端权威合并）。WebSocket 是唯一可编辑通道；SSE 是只读实时流兼 WebSocket 不可用时的自动降级通道。
+A real-time shared sheet for editing **the same document** together: a Google Docs-like WYSIWYG editor with H1–H3 headings and an outline rail, anonymous `AnonNNNN` identities, live remote cursors and presence, tidy square image thumbnails with a zoomable lightbox, Owner/private-PIN controls, lock editing, comments, history snapshots, member management, exports, and Rust-rendered SEO pages. The Android client is a Kotlin + Jetpack Compose native shell around the system WebView, so the UI, editor, and Yjs WebSocket collaboration stay 100% consistent across Web and Android.
 
-## 快速开始
+- **Single Rust binary**: HTTP API, WebSocket/SSE, SQLite persistence, authoritative Yjs (`yrs`) merge, SEO pages, and static assets all run in one `writer` process with no Node runtime dependency.
+- **Pure JavaScript frontend**: Svelte 5 + Bits UI + Tailwind CSS v4 + Vite + ProseMirror + Yjs. There is no TypeScript code or `tsconfig` in the repository.
+- **Real-time collaboration**: Yjs in the browser ↔ `yrs` on the server. WebSocket is the only editable channel; SSE is a read-only live stream and automatic fallback when WebSocket is unavailable.
 
-前置：Rust（1.85+，本项目在 1.100 验证）、Bun（或 npm/pnpm）、SQLite 由 `rusqlite` 内置编译，无需系统安装。
+## Quick start
+
+Prerequisites: Rust (1.85+, verified with 1.100), Bun (or npm/pnpm); SQLite is compiled in through `rusqlite`, so no system SQLite package is required.
 
 ```bash
-# 1. 构建前端（产物在 web/dist，构建期会被 rust-embed 内嵌进二进制）
+# 1. Build the frontend (output in web/dist, embedded into the binary at build time)
 cd web
 bun install
 bun run build
 cd ..
 
-# 2. 构建并运行 Rust 服务
+# 2. Build and run the Rust service
 cargo build --release
 BIND_ADDR=0.0.0.0:3000 DATA_DIR=./data ./target/release/writer
 ```
 
-打开 `http://localhost:3000` 会跳转到 `/main`。`data/` 目录会保存 `writer.db`（SQLite）、`uploads/`（图片原图）与 `.cache/`（缩略图和灯箱预览衍生物），部署时记得持久化并备份。
+Opening `http://localhost:3000` redirects to `/main`. `DATA_DIR` stores `writer.db` (SQLite), `uploads/` (original images), and `.cache/` (generated thumbnails and lightbox previews). Persist and back up that directory in production.
 
-> 如果只想在本机运行，前端可以直接 `bun run dev`（默认 5173，代理 `/api`、WebSocket 到 `VITE_API_TARGET`，默认 `http://127.0.0.1:3000`），后端 `cargo run`。
+> For local frontend development, run `bun run dev` in `web/` (default port 5173, proxying `/api` and WebSocket to `VITE_API_TARGET`, default `http://127.0.0.1:3000`) and `cargo run` for the backend.
 
-### 部署为 systemd 常驻服务
+### Run as a systemd service
 
-仓库里的 `deploy/writer.service` 是部署单元示例（程序目录 `/opt/writer`，二进制 `/opt/writer/bin/writer`，数据目录 `/var/lib/writer`，监听 `0.0.0.0:3100`）：
+The repository includes `deploy/writer.service` as an example (binary under `/opt/writer/bin/writer`, data under `/var/lib/writer`, listening on `0.0.0.0:3100`):
 
 ```bash
 install -d /opt/writer/bin /var/lib/writer
@@ -41,231 +43,233 @@ systemctl enable --now writer.service
 systemctl status writer.service --no-pager
 ```
 
-查看日志与重启：
+Logs and restarts:
 
 ```bash
 journalctl -u writer.service -f
 systemctl restart writer.service
 ```
 
-部署到局域网 IP 且没有域名时，`PUBLIC_BASE_URL` 可以留空（canonical / sitemap 会按请求的 `Host` 生成）；以后绑定域名并上 HTTPS 时设置 `PUBLIC_BASE_URL=https://example.com`、`SECURE_COOKIES=true`。
+For a LAN IP deployment without a domain, `PUBLIC_BASE_URL` may stay empty (canonical/sitemap URLs are derived from the request `Host`). For a public HTTPS deployment, set `PUBLIC_BASE_URL=https://example.com` and `SECURE_COOKIES=true`.
 
-### 构建 Android 客户端
+### Build the Android client
 
-Android 工程位于 `android/`（Kotlin + Compose 原生外壳 + 系统 WebView，包名 `com.coskrib.app`，minSdk 29 / targetSdk 36，已开启 R8 压缩/资源裁剪），版本号直接读取仓库根目录 `VERSION`。签名配置来自本地的 `android/keystore.properties` 与 keystore 文件（均已 `.gitignore`，不要提交）：
+The Android project lives in `android/` (Kotlin + Compose native shell + system WebView, package `com.coskrib.app`, minSdk 29 / targetSdk 36, R8 shrinking and resource optimization enabled). The version comes from the root `VERSION` file. Signing config is read from local `android/keystore.properties` and a keystore file (both gitignored; never commit them):
 
 ```bash
 cd android
 export ANDROID_HOME="$HOME/android-sdk" ANDROID_SDK_ROOT="$HOME/android-sdk"
 ./gradlew --no-daemon assembleRelease
-# 产物：app/build/outputs/apk/release/app-release.apk（已签名）
+# Output: app/build/outputs/apk/release/app-release.apk (signed)
 adb install -r app/build/outputs/apk/release/app-release.apk
 ```
 
-也可以把重活交给远程构建机：
+You can also offload heavy builds to a remote build host:
 
 ```bash
 WRITER_BUILD_HOST=build-box \
   ./scripts/remote.sh 'cd android && ANDROID_HOME="$HOME/android-sdk" ./gradlew --no-daemon assembleRelease'
 ```
 
-Android 客户端是 Kotlin + Compose 原生外壳 + 系统 WebView：页面直接加载已加入服务器的 Coskrib Web 版（编辑器、评论、历史、分享、设置、管理后台和 Web 完全一致；实时协作直接复用 ProseMirror + Yjs + WebSocket）；原生外壳负责首次服务器配置、多服务器列表与切换、底栏「文稿 / 我的 / 设置」、Cookie 隔离与清除、主题/状态栏同步、系统返回与路由同步（返回手势优先关闭页面内菜单/面板/弹窗）、图片与 Markdown 文件选择、系统下载、外链跳转、`writer://` 深链/分享目标/快捷方式、快速打开文稿地址、相机扫描配对二维码。正式版 APK 作为 GitHub Release 资产发布，仓库内 `bin/coskrib-android.apk`（约 2.4 MB）为本地构建产物（已 gitignore）。
+The Android client loads the full Coskrib web app from the selected server (editor, comments, history, sharing, settings, admin console, and real-time collaboration are identical to Web). The native shell owns first-run server setup, multi-server add/switch/rename/remove, server-scoped encrypted cookie snapshots, theme and system-bar sync, the bottom tabs **Documents / Me / Settings** (native labels), system back handling (closing in-page menus, panels, and dialogs layer by layer first), image and Markdown file picking, system downloads, external links, `writer://` deep links/share targets/shortcuts, opening a document address, QR pairing, and native printing through `PrintManager` for PDF/print views. The signed APK is published as a GitHub Release asset; the local `bin/coskrib-android.apk` build product is gitignored.
 
-## 功能一览
+## Features
 
-| 能力 | 行为 |
+| Area | Behavior |
 | --- | --- |
-| 实时共享文档 | 所有人在同一份 ProseMirror 富文本文档里直接输入；字符级合并、无提交按钮、无“每人一条”留言；`Ctrl/⌘+Z` 只撤销自己的操作 |
-| 匿名身份 | 浏览器指纹（本地哈希）+ HttpOnly 身份 Cookie → `AnonNNNN`（数字随机且稳定）；指纹只用于昵称，不作为权限凭据 |
-| 在线与输入提示 | Yjs awareness：远端光标显示 `AnonNNNN` 名字标签与选区颜色；输入时标签全不透明，停止输入 5 秒后变淡（`opacity: .42`），对方失焦/切走时隐藏其光标；工具栏右侧显示在线头像，成员输入时显示「AnonNNNN 正在输入…」 |
-| 所见即所得格式 | 加粗、斜体、下划线、删除线（红色线条）、spoiler、行内代码、代码块（可带语言）、引用、链接、内联图片、**标题 H1–H3**、分割线；剧透默认隐藏、点击才显示、鼠标移开 5 秒后重新覆盖；仍不支持列表、表格、原始 HTML；粘贴外部富文本会过滤降级 |
-| 标题与大纲 | Markdown 快捷输入 `# `/`## `/`### ` 或快捷键 `Ctrl/⌘+Alt+1/2/3` 创建标题（转换后光标留在标题内，`Ctrl/⌘+Alt+0` 还原正文）；顶部工具栏不再显示 H1–H3/引用/代码/分割线/剧透按钮，功能与快捷输入保留。存在标题时，≥960px 右侧显示粘性大纲（中屏允许挤占编辑区），大纲与编辑卡片顶部对齐、Header 贯穿编辑区与大纲两栏；更窄屏幕通过顶部「大纲」按钮打开右侧抽屉，自动高亮当前章节并支持点击跳转；SEO 首屏按 `h2/h3/h4` 语义输出 |
-| Markdown 快捷输入 | `**粗体**`、`*斜体*`、`__下划线__`、`~~删除线~~`、`||剧透||`、`` `代码` ``、`[文字](https://…)`、`# ` 标题、`> ` 引用、`----` 分割线、```` ```语言 ```` + 空格代码块；代码块末尾输入 ```` ``` ```` + 回车退出；工具栏只保留撤销/重做、B/I/U/S、链接、图片，快捷键（`Ctrl/⌘+B/I/U`、`Shift+X`、`Shift+P`、`E`、`Alt+C`、`Shift+9`、`K`）仍可用 |
-| 图片与灯箱 | 编辑器内右键「上传图片…」，或工具栏图片按钮 / 直接粘贴截图 / 拖入图片；编辑器与 SEO 页统一使用 32×32 px 方形缩略图（`object-fit: cover`，图片右侧留出光标净空）；点击打开灯箱看压缩预览图，支持桌面滚轮以鼠标位置为中心缩放、拖动平移，手机双指捏合以两指中点为中心缩放、单指拖动，带复位按钮与缩放百分比；可下载原图（服务端生成衍生图/去 EXIF/防盗链/隐藏原文件名） |
-| 右键菜单 | 编辑区右键提供查看大图/链接操作、上传图片、加粗、斜体、下划线、删除线、复制为 Markdown/富文本、导入 Markdown；剧透、行内代码、代码块、引用、插入分割线与标题的菜单入口隐藏，功能保留 |
-| 顶部菜单与下载 | 顶部操作区包含实时状态、认领 Owner、大纲（窄屏）、评论、复制链接、主题切换、新建与「⋯」；「⋯」内保留专注模式、高对比度、界面语言、个人设置、下载、成员管理（Owner，带待处理编辑申请数量）、锁定、文章设置、历史版本与删除文章；下载在桌面/宽屏为右侧独立浮动二级菜单（放不下时自动翻到左侧并保持在视口内，一级菜单不增高），手机端为独立二级面板（带返回）；`评论 / 查找文档 / 复制链接` 不再放在更多菜单里。Footer 中间只保留 `COSKRIB · 公开/私密/已锁定 · 隐私说明 · 版本号` 一组居中，右侧只保留字符数；header 贯穿编辑区 + 大纲栏，无大纲时与编辑卡片同宽；文章顶栏始终只显示 `/slug`，不展示域名和端口。手机端文章页顶部未吸顶时完全透明，吸顶后才显示横向铺满屏幕宽度的毛玻璃背景；在线状态只留小头像；有评论时标题栏显示评论徽标并在新评论到达时播放小动画（本人评论与删除不播放） |
-| 版本号与隐私说明 | 编辑卡片下方居中显示「隐私说明 · 版本号」，editor footer 右侧只保留字符数与上传提示；新建页、PIN 门、404、加载页、SEO 页脚与 `/api/health` 均显示版本/隐私入口。`/privacy` 隐私说明页（Rust SSR + SPA 可直接访问）；单一版本来源为仓库根目录 `VERSION`（当前正式版 `0.0.1`），后续开发期使用 `beta.N` 后缀 |
-| 新建 | `/new` 表单可自定义 URL 或随机生成；任何不存在的单段地址（如 `/newarticle`）显示「创建这篇文章」并成为 Owner；`/main` 初始无主，第一位点击「认领 Owner」的浏览器成为 Owner |
-| 公开 / 私密 | 公开：拿到链接即可查看；未锁定时打开即自动成为成员并可编辑。私密：进入需 4 位数字密码，修改密码或转为私密时立即断开所有非 Owner 实时连接 |
-| 锁定编辑 | 锁定后**已有成员和 Owner**继续实时编辑；**新访客只读**（工具栏禁用、无法写入、仍可下载）；Owner 解锁后，已打开的只读访客会自动升级为成员 |
-| Owner | 可设置公开/私密、修改 4 位 PIN、锁定/解锁、开关搜索引擎收录、删除整篇文章；也可以像其他成员一样直接选中删除正文内容 |
-| 删除 | 设置或「⋯」菜单 → 删除文章，需输入完整 slug 确认；所有在线成员被带回文稿列表（宽屏 `/main`，手机 `/library`） |
-| SEO | Rust 为每篇公开文章直出 `<title>`、description、canonical、Open Graph、Twitter Card、JSON-LD 与已发布正文 HTML；私密文章只返回通用壳 + `X-Robots-Tag: noindex, nofollow`；不存在的地址返回真实 404；`/robots.txt`、`/sitemap.xml` 动态生成；公开文章图片可无 Cookie 抓取（用于 `og:image`），私密图片需要鉴权 |
-| 收录开关 | 公开文章默认允许收录；Owner 可在「文章设置」关闭，关闭后加 `noindex` 并移出 `sitemap.xml`；私密文章永不收录 |
-| 主题与适配 | 暖纸张浅色 / 深色主题（本地存储，深色下编辑卡片与背景明度区分更清楚）；桌面、平板、手机响应式；手机端滚动时 header 吸顶并收成紧凑一行（吸顶时才显示全宽毛玻璃背景），输入时隐藏顶部工具栏并在键盘上方停靠紧凑格式栏；加载界面与内容交叉淡入淡出（尊重 `prefers-reduced-motion`）；远端光标 `AnonNNNN` 标签移动带 300ms 平滑动画；统一细滚动条（浅/深色自动适配，弹窗滚动内容在内层容器中滚动，外层圆角裁切滚动条，露出的小三角不再出现）；完整中/英文界面切换：默认随浏览器语言自动选择中文/英文，手动选择持久化，文章页与 `/me`、`/privacy`、`/new` 等无文章页（BareHeader）以及管理后台均可切换；API 错误按错误码本地化，导出 HTML/PDF/Markdown/纯文本跟随当前语言，管理后台日志事件显示可读标签 |
-| 个人设置（`/me`） | 昵称/头像、我的文章列表（创建/加入/收藏/置顶/搜索）、回收站、最近动态、恢复 Owner；手机端收敛为当前服务器资料卡（头像/昵称编辑展开、Anon 编号、加入/ Owner/收藏统计与 Owner 恢复二级面板）；底部返回按钮智能回到进入前的页面（无站内历史时兜底 `/main`）；文字头像统一为匿名编号后两位 `NN` 的圆形头像（评论/在线/个人设置一致） |
-| 评论 | 桌面端评论按钮在面板打开时显示数量，关闭即隐藏；手机端标题栏在有评论时常驻评论徽标并在新评论到达时播放小动画；评论卡片只保留头像、作者、时间、引用与正文；删除按钮放在卡片右上角（仅作者/Owner 可见） |
-| 管理后台 | `/admin` 使用 `ADMIN_TOKEN` 登录：概览统计（文章/回收站/身份/附件/评论/成员/分享/快照/上传占用）、文稿管理（搜索、状态筛选、分页、打开、二次确认软删除、恢复）、回收站、身份列表（搜索、Owner/加入/评论统计）、全站日志（事件、级别、关键字筛选与分页）、全站设置分组（品牌与外观/语言与隐私）与前后端校验；顶部使用与 Web 一致的 Co 标识 |
-| Android 客户端 | Kotlin + Compose 原生外壳 + 系统 WebView：底栏为「文稿 / 我的 / 设置」，底栏背景延伸至屏幕下边缘（按钮仍位于手势条上方）；文稿首页是手机优先的简洁文章列表（「文稿地址」输入框 + 打开、新建、更多里的回收站/动态/隐私），点击进入极简文章页（顶部返回 + `/slug` + `⋯`，有评论时显示评论徽标；格式工具只在键盘上方出现，在线状态只留小头像，footer 只留保存状态；顶部未吸顶透明、吸顶后全宽毛玻璃）；「我的」只展示当前服务器上的个人资料（头像/昵称编辑展开、Anon 编号、加入·Owner·收藏统计 + Owner 恢复二级面板）；设置为一屏 5 行分组（外观/服务器/加入与配对/数据与隐私/关于）+ 二级页，从设置点「文稿」不会再错误停在「我的」；多服务器添加/切换/重命名/移除（默认名称含端口；每台服务器 Cookie 用 Android Keystore 加密快照并按服务器隔离）、主题支持跟随系统/浅色/深色并实时同步页面与外壳、系统返回优先关闭页面内菜单/面板/弹窗并再返回上一级、图片与 Markdown 文件选择、系统下载、外链、深链/分享/快捷方式、扫描配对二维码、PDF 视图通过原生 `PrintManager` 调起系统打印；「Co」新图标（自适应图标前景按 Web 图标比例对齐）；R8 压缩后 APK 约 2.4 MB |
+| Real-time document | Everyone edits one ProseMirror rich-text document; character-level merge, no submit button, no per-person threads; `Ctrl/⌘+Z` only undoes your own changes. |
+| Anonymous identity | Browser fingerprint (hashed locally) + HttpOnly identity cookie → `AnonNNNN` (stable random number); the fingerprint is only used to assign a nickname and is not an authorization credential. |
+| Presence and typing | Yjs awareness: remote carets show `AnonNNNN` labels and selection colors; labels stay opaque while typing and fade to `opacity: .42` after 5 seconds idle; losing focus hides that caret. Online avatars use two-digit `NN` circles and show “AnonNNNN is typing…”. |
+| WYSIWYG formatting | Bold, italic, underline, red strikethrough, spoiler, inline code, code blocks with languages, blockquotes, links, inline images, headings H1–H3, and horizontal rules. Spoilers stay hidden until clicked and re-cover after 5 seconds away. Tables, lists, and raw HTML are not supported; pasted rich text is filtered. |
+| Headings and outline | Markdown shortcuts `# `/`## `/`### ` or `Ctrl/⌘+Alt+1/2/3` create headings (`Ctrl/⌘+Alt+0` returns to paragraph). At ≥960px a sticky outline rail appears beside the editor and aligns with the sheet top; narrower screens open an outline drawer from the header, highlighting the active section and jumping on click. |
+| Markdown shortcuts | `**bold**`, `*italic*`, `__underline__`, `~~strike~~`, `||spoiler||`, `` `code` ``, `[text](https://…)`, `# ` headings, `> ` quotes, `----` rules, and fenced code blocks. The toolbar only keeps undo/redo, B/I/U/S, link, and image; keyboard shortcuts remain available. |
+| Images and lightbox | Upload from the context menu, toolbar, paste, or drag-and-drop. Inline images use 32×32 square WebP thumbnails; clicking opens a lightbox with compressed preview, wheel/pinch zoom around the pointer/touch midpoint, drag panning, reset, and zoom percentage. Originals can be downloaded from the lightbox; the server strips EXIF, generates WebP derivatives, blocks hotlinking, and hides original filenames. |
+| Context menu | Right-click in the editor for image/link actions, image upload, bold/italic/underline/strikethrough, copy as Markdown or rich text, and Markdown import. Hidden formatting entries remain accessible through shortcuts and Markdown input. |
+| Header menu and downloads | The header shows live status, claim Owner, outline (narrow screens), comments, copy link, theme toggle, New, and `⋯`. The menu contains focus mode, high contrast, language, profile, downloads, member management (Owner, with pending request count), lock, article settings, history, and delete. Downloads open a floating submenu on desktop (collision-aware, flips left when needed) or a separate secondary panel on mobile. Copy/find/comments are not duplicated in the menu. The footer centers `COSKRIB · PUBLIC/PRIVATE/LOCKED · PRIVACY · version` and shows only the character count on the right. The article header always shows only `/slug`, never the host or port. On mobile the header is fully transparent at rest and gains a full-width glass background only when stuck; presence keeps only small avatars, and an existing comment count appears as a header badge with a small pulse animation for new remote comments. |
+| Version and privacy | The sheet footer shows Privacy and version; New, PIN gate, 404, loading, SEO footer, and `/api/health` also expose version/privacy. `/privacy` is rendered by Rust SSR and usable as SPA. `VERSION` at the repository root is the single source of truth (currently `0.0.1`). |
+| Create article | `/new` accepts a custom URL or generates a random one; any missing single-segment URL shows “Create this article” and makes the creator Owner; `/main` starts ownerless until someone clicks Claim Owner. |
+| Public / Private | Public: anyone with the link can view and, while unlocked, automatically joins as an editable member. Private: requires a 4-digit PIN or 6–10 character alphanumeric password; rotating the PIN or making an article private disconnects non-Owner realtime connections immediately. |
+| Locking | When locked, existing members and the Owner keep editing, while new visitors are read-only; unlocking upgrades already-open read-only visitors automatically. |
+| Owner controls | Change public/private access and PIN/password, lock/unlock, toggle search indexing, manage members/bans/edit requests, restore history, delete the article, and edit/delete body content like any member. |
+| Delete | Settings or `⋯` → Delete Article requires typing the slug to confirm; online members are returned to the documents list (desktop `/main`, mobile `/library`). |
+| SEO | Rust-rendered public article pages with `<title>`, description, canonical, Open Graph, Twitter Card, JSON-LD, and published body HTML; private pages return a generic shell with `X-Robots-Tag: noindex, nofollow`; missing slugs return real 404s; dynamic `/robots.txt` and `/sitemap.xml`; public images are fetchable without cookies for social cards, private images require authentication. |
+| Indexing switch | Public articles are indexable by default; Owner can disable indexing, which adds `noindex` and removes the article from `sitemap.xml`. Private articles are never indexed. |
+| Themes and responsiveness | Warm paper light theme and dark theme (persisted locally), responsive desktop/tablet/mobile layout, loading-to-content cross-fade, 300 ms remote cursor label glide, keyboard-docked formatting bar on mobile, hover/focus states, and `prefers-reduced-motion` support. Thin custom scrollbars; modals scroll inside an inner clipped layer so scrollbar ends never poke outside rounded corners. Full Chinese/English UI with browser-language default, manual override persisted, API error localization, and localized logs/exports. |
+| Profile (`/me`) | Nickname, avatar, article list (created/joined/favorite/pinned/search), trash, recent activity, and Owner recovery. On mobile it becomes a current-server profile card with expandable edit actions, `AnonNNNN`, joined/Owner/favorite counts, and an Owner recovery secondary panel. Back button returns to the previous in-app page with `/main` fallback. |
+| Comments | Desktop comment button shows count only while the panel is open; mobile header shows a persistent badge when comments exist and pulses on new remote comments. Cards keep avatar, author, time, quote, and body; delete sits at top-right for the author/Owner. |
+| Admin console | `/admin` logs in with `ADMIN_TOKEN`: overview stats (articles, trash, identities, attachments, comments, members, shares, snapshots, storage), document management (search, status filter, pagination, open, confirm-to-trash, restore), trash, identity directory with usage counts, filterable/paginated audit logs, and grouped site settings with validation. |
+| Android client | Kotlin + Compose shell + system WebView: bottom tabs Documents / Me / Settings with edge-to-edge background under the gesture bar; mobile-first Documents list with document-address opener, New, and More (trash/activity/privacy); minimal article header (back + `/slug` + more, comment badge, long-press-style keyboard formatting dock, minimal presence and save-only footer); current-server Me profile; five-row grouped Settings with subpages; multi-server add/switch/rename/remove (default names include ports, per-server cookies encrypted with Android Keystore snapshots); system/light/dark theme synced live; layered system back; file/image picking, downloads, external links, deep links/shortcuts, camera QR pairing, native `PrintManager` printing; aligned Co launcher/shortcut icon; R8-shrunk APK about 2.4 MB. |
 
-### 权限模型
+### Permission model
 
-| 场景 | 查看 | 编辑 | 说明 |
+| Scenario | View | Edit | Notes |
 | --- | --- | --- | --- |
-| 公开、未锁定 | 所有人 | 打开页面即自动加入成员，可编辑 | 新浏览器首次 GET 文档状态即入成员表 |
-| 公开、已锁定 | 所有人 | 仅 Owner + 已加入成员 | 新访客只读；解除锁定后新访客下次打开即可编辑 |
-| 私密、未锁定 | Owner 或输入正确 PIN 的浏览器 | 输入 PIN 后自动加入成员，可编辑 | PIN 5 次错误锁定 10 分钟（按文章 + IP） |
-| 私密、已锁定 | Owner 或输入正确 PIN 的浏览器 | 仅 Owner + 已加入成员 | 锁定期间新输入 PIN 的访客只读 |
+| Public, unlocked | Everyone | Opening the page auto-joins as a member and allows editing | First GET of document state joins the member table. |
+| Public, locked | Everyone | Owner + existing members only | New visitors are read-only; unlocking lets new visitors join on their next visit. |
+| Private, unlocked | Owner or browsers with the correct PIN/password | Auto-joins after PIN/password entry | 5 failures per article + IP locks entry for 10 minutes. |
+| Private, locked | Owner or browsers with the correct PIN/password | Owner + existing members only | New PIN-verified visitors are read-only while locked. |
 
-**Owner 身份**通过创建文章时下发的 HttpOnly Cookie（`wr_o_<articleId>`）识别。可在「文章设置 → Owner 恢复与设备配对」生成一次性恢复码，或在另一台设备配对（Web 端显示二维码，Android 扫码）继承 Owner 身份；已配对设备可在同一面板查看和撤销。
+**Owner identity** is recognized by the HttpOnly `wr_o_<articleId>` cookie issued when creating an article. The Owner can generate a one-time recovery code or pair another device (Web shows the pairing QR code; Android scans it) to inherit Owner access; paired devices are listed and revocable in article settings → Owner recovery & device pairing.
 
-**匿名名字**由浏览器指纹哈希映射，指纹在本机计算，仅哈希发给服务端。相同浏览器配置（如无痕窗口、同型号自动化浏览器）可能得到相同指纹；此时身份 Cookie 仍可区分，但清 Cookie 后会共享同一个 `AnonNNNN`。
+**Anonymous names** are derived from a local fingerprint hash sent to the server. Identical browser configurations (e.g. incognito or the same automation profile) can share a fingerprint; the identity cookie still separates them, but clearing cookies may share the same `AnonNNNN`.
 
-## Markdown 方言（导出与 SEO 渲染）
+## Markdown dialect (exports and SEO rendering)
 
-| 语法 | 渲染 |
+| Syntax | Rendering |
 | --- | --- |
-| `**文字**` / `***文字***` | 加粗 / 加粗斜体 |
-| `*文字*` | 斜体 |
-| `__文字__` | 下划线 |
-| `~~文字~~` | 删除线（红色线条） |
-| `----` / `***` / `___` | 水平分割线（SEO 页渲染为 `<hr class="md-hr" />`） |
-| `\|\|文字\|\|` | spoiler（编辑器/查看页悬停或点击显示） |
-| `` `代码` `` | 行内代码 |
-| ```` ```语言 ... ``` ```` | 代码块（围栏长度随内容自动加长） |
-| `# 标题` / `## 标题` / `### 标题` | 一级至三级标题（SEO 页渲染为 `h2`/`h3`/`h4`，仅支持前三档） |
-| `> 文字` | 引用 |
-| `[文字](https://…)` / `[文字](mailto:…)` | 链接（仅 http/https/mailto；`rel="nofollow ugc noopener noreferrer"`） |
-| `![alt](/api/articles/<slug>/attachments/<id>)` | 仅允许本文附件地址的图片；外部图片在 SEO 渲染中降级为文字 |
+| `**text**` / `***text***` | Bold / bold italic |
+| `*text*` | Italic |
+| `__text__` | Underline |
+| `~~text~~` | Strikethrough (red line) |
+| `----` / `***` / `___` | Horizontal rule (`<hr class="md-hr" />` in SEO pages) |
+| `\|\|text\|\|` | Spoiler (hover/click to reveal in viewer) |
+| `` `code` `` | Inline code |
+| ```` ```lang ... ``` ```` | Fenced code block (fences grow automatically when needed) |
+| `# Heading` / `## Heading` / `### Heading` | H1–H3 (rendered as `h2`/`h3`/`h4` in SEO pages) |
+| `> text` | Blockquote |
+| `[text](https://…)` / `[text](mailto:…)` | Safe links (`rel="nofollow ugc noopener noreferrer"`) |
+| `![alt](/api/articles/<slug>/attachments/<id>)` | Only attachments from the same article are allowed; external images degrade to text in SEO rendering |
 
-普通文字里的 Markdown 控制字符由编辑器在快照里转义。服务端 `src/markdown.rs` 对快照再做一次严格转义渲染（不信任客户端 HTML），并负责 `.md` 快照 / `.txt` 导出与 SEO 首屏的一致性。
+Markdown control characters in plain text are escaped in snapshots. Server-side `src/markdown.rs` strictly escapes snapshots again (never trusts client HTML) and keeps `.md`/`.txt` exports and SEO rendering consistent.
 
-## 配置项
+## Configuration
 
-| 环境变量 | 默认值 | 说明 |
+| Environment variable | Default | Description |
 | --- | --- | --- |
-| `BIND_ADDR` | `0.0.0.0:3000`（或 `0.0.0.0:$PORT`） | 监听地址；`PORT` 也可用 |
-| `DATA_DIR` | `./data` | SQLite `writer.db`、原图 `uploads/` 与衍生物缓存 `.cache/` 所在目录 |
-| `PUBLIC_BASE_URL` | 自动从请求 `Host` 推导 | 生成 canonical / OG / sitemap / 导出里的绝对地址；生产强烈建议显式设置，如 `https://example.com` |
-| `SECURE_COOKIES` | `false` | HTTPS 部署时设为 `true`（Cookie 加 `Secure`；也会影响默认推导的 URL scheme） |
-| `TRUST_PROXY` | `false` | 仅在可信反代后面设为 `true`，才会采用 `X-Forwarded-Proto` / `X-Forwarded-For`（用于 URL scheme 与 PIN 限流 IP） |
-| `APP_SECRET` | 首次启动随机生成并存库 | ≥32 字节的 hex（64 个 hex 字符）；用于私密访问令牌 HMAC。多实例共享数据库时才需要显式设置 |
-| `RUST_LOG` | `writer=info` | tracing 日志过滤 |
+| `BIND_ADDR` | `0.0.0.0:3000` (or `0.0.0.0:$PORT`) | Listen address; `PORT` also works |
+| `DATA_DIR` | `./data` | Directory for `writer.db`, original images in `uploads/`, and derivative cache in `.cache/` |
+| `PUBLIC_BASE_URL` | Derived from request `Host` | Absolute base URL for canonical/OG/sitemap/exports; strongly recommended in production, e.g. `https://example.com` |
+| `SECURE_COOKIES` | `false` | Set `true` on HTTPS deployments (adds `Secure` to cookies and affects derived URL scheme) |
+| `TRUST_PROXY` | `false` | Only enable behind a trusted reverse proxy to honor `X-Forwarded-Proto`/`X-Forwarded-For` (URL scheme and PIN rate-limit IPs) |
+| `APP_SECRET` | Generated on first run and stored in DB | At least 32 bytes of hex (64 hex chars); HMAC key for private access tokens; only needed explicitly when multiple instances share a database |
+| `RUST_LOG` | `writer=info` | Tracing log filter |
 
-健康检查：`GET /api/health` 返回 `{"status":"ok","version":"0.0.1"}`，版本号由仓库根目录 `VERSION` 经 `build.rs` 注入，与前端、SEO 页脚和 Android `versionName` 保持一致。
+Health check: `GET /api/health` returns `{"status":"ok","version":"0.0.1"}`. The version is injected from the root `VERSION` file by `build.rs` and matches frontend, SEO footer, and Android `versionName`.
 
-### 反向代理提示
+### Reverse proxy notes
 
-- WebSocket：`/api/articles/<slug>/ws` 需要 `Upgrade` / `Connection` 头。
-- SSE：`/api/articles/<slug>/events` 需要关闭响应缓冲（Nginx `proxy_buffering off;` / `X-Accel-Buffering: no` 已在响应中设置）。
-- 保留原始 `Host`，设置 `PUBLIC_BASE_URL=https://你的域名`、`SECURE_COOKIES=true`、`TRUST_PROXY=true`。
-- 上传接口最大 8 MB 图片（请求体上限 9 MB），按需调整反代 `client_max_body_size`。
+- WebSocket: `/api/articles/<slug>/ws` requires `Upgrade` and `Connection` headers.
+- SSE: `/api/articles/<slug>/events` needs response buffering disabled (Nginx `proxy_buffering off;` / `X-Accel-Buffering: no` is set by the response).
+- Preserve the original `Host` header and set `PUBLIC_BASE_URL=https://your-domain`, `SECURE_COOKIES=true`, `TRUST_PROXY=true`.
+- Upload size limit is 8 MB per image (9 MB request body cap); adjust reverse proxy `client_max_body_size` if needed.
 
-## 架构
+## Architecture
 
 ```
-浏览器
+Browser
   ProseMirror (WYSIWYG) + Yjs (CRDT) + Awareness
-      │ WebSocket  /api/articles/:slug/ws       （编辑：document update / awareness / snapshot）
-      │ EventSource /api/articles/:slug/events  （只读兜底：sync_state + 增量更新 + 状态事件）
+      │ WebSocket  /api/articles/:slug/ws       (editing: document update / awareness / snapshot)
+      │ EventSource /api/articles/:slug/events  (read-only fallback: sync_state + updates + events)
       ▼
-Rust 单进程 (Axum)
-  ├─ identity：指纹 → AnonNNNN，HttpOnly Cookie
-  ├─ auth：Owner Cookie、PIN（Argon2）、HMAC 访问令牌、限流
-  ├─ Room：内存 yrs::Doc + awareness 缓存 + 订阅者广播 + 防抖持久化
-  ├─ SQLite：articles / documents(state BLOB, content_md, content_text) / attachments / members / identities
-  ├─ 文件：DATA_DIR/uploads/<articleId>/<attachmentId>.<ext>（原图）与 DATA_DIR/.cache/（缩略图/预览）
-  ├─ SEO：Markdown→安全 HTML；按文章直出首屏；robots / sitemap / 404 / noindex
-  └─ 静态资源：Vite 构建产物（rust-embed 内嵌）
+Rust single process (Axum)
+  ├─ identity: fingerprint → AnonNNNN, HttpOnly cookie
+  ├─ auth: Owner cookies, PIN (Argon2), HMAC access tokens, rate limits
+  ├─ Room: in-memory yrs::Doc + awareness cache + subscriber broadcast + debounced persistence
+  ├─ SQLite: articles / documents (state BLOB, content_md, content_text) / attachments / members / identities / snapshots / comments / shares
+  ├─ files: DATA_DIR/uploads/<articleId>/<attachmentId>.<ext> (originals)
+  │         DATA_DIR/.cache/<articleId>/(*.thumb.webp, *.preview.webp)
+  ├─ SEO: Markdown → safe HTML; per-article SSR shell; robots / sitemap / 404 / noindex
+  └─ static assets: Vite build output embedded with rust-embed
 ```
 
-### 实时协议要点
+### Realtime protocol highlights
 
-- 连接时服务端发送 `sync_state { update: base64 }`（完整 Yjs 状态）与缓存中的 awareness；客户端应用后把自己的完整状态合并回服务端（Yjs update 幂等，天然支持离线/重连补齐）。
-- 客户端发送：`update`（Yjs 增量）、`awareness`（Yjs awareness 二进制，服务端不解析只缓存转发）、`snapshot`（防抖约 420ms 的 Markdown + 纯文本快照，用于导出与 SEO）。
-- 服务端向订阅者推送：`doc_update`、`awareness`、`awareness_remove`、`presence`、`article_updated`、`access_revoked`、`article_deleted`、`error`。
-- 只读/被撤销权限的连接无法提交 `update`/`snapshot`；切换私密或修改 PIN 时服务端向所有非 Owner 连接发送 `access_revoked` 并关闭。
-- 客户端 WebSocket 断开或 2.2 秒内未连上时，自动打开 SSE 只读同步并在后台按退避重连 WebSocket；恢复后关闭 SSE 并自动恢复编辑。SSE 模式下发送的任何编辑都会被客户端禁用（服务端也不接受）。
+- On connect the server sends `sync_state { update: base64 }` (full Yjs state) plus cached awareness; the client applies it and merges its full state back (idempotent Yjs updates make offline/reconnect catch-up natural).
+- Client sends `update` (incremental Yjs), `awareness` (opaque Yjs awareness binary cached and relayed), and `snapshot` (debounced Markdown + plain text for exports/SEO).
+- Server pushes `doc_update`, `awareness`, `awareness_remove`, `presence`, `article_updated`, `comments_updated`, `access_revoked`, `article_deleted`, `identity_banned`, `doc_replaced`, and `error`.
+- Read-only or revoked connections cannot submit `update`/`snapshot`; switching to private or rotating PIN sends `access_revoked` to non-Owner connections and closes them.
+- When WebSocket disconnects or fails to connect within 2.2 s, the client opens SSE read-only sync and reconnects in the background with backoff; editing is disabled in SSE mode until WebSocket recovers.
 
-### 数据与持久化
+### Data and persistence
 
-- Yjs 文档状态在内存中由 `yrs` 权威合并；有改动后约 180ms 防抖写回 `documents.state`，文章删除时停止写回。进程被强杀时可能丢失最后不到一秒的编辑；正常关闭/切页前快照已经过 WebSocket 发送。
-- Markdown/纯文本快照即时写入 `documents.content_md/content_text`，同时更新 `articles.updated_at`（sitemap `lastmod` 来源）。
-- 超过 24 小时且不再出现在快照 Markdown 中的上传附件会由后台任务清理（启动 2 分钟后首次执行，之后每小时一次）。
-- 删除文章会级联删除文档、成员关系、附件记录并移除对应上传目录。
+- Yjs document state is merged authoritatively in memory by `yrs` and flushed to `documents.state` after roughly 180 ms of debounce changes; article deletion stops flushing. A hard process kill may lose the last sub-second edit; graceful navigation/shutdown flushes snapshots first.
+- Markdown/plain-text snapshots write immediately to `documents.content_md`/`content_text` and update `articles.updated_at` (sitemap `lastmod`).
+- Uploaded attachments older than 24 hours that are no longer referenced by the Markdown snapshot are cleaned by a background task (first run 2 minutes after startup, then hourly).
+- Deleting an article cascades document, members, attachments, and derivative files and removes the article's uploads and cache directories.
+- Legacy thumbnails/previews found in `uploads/` are moved into `.cache/` automatically at startup; backups include both `uploads/` and `.cache/`.
 
-## 开发与测试
+## Development and testing
 
 ```bash
-# 后端格式 / Lint / 单元 + 集成测试（14 个单元测试 + 15 个集成测试，含真实 WebSocket/SSE 协议测试）
+# Backend format / lint / unit + integration tests (14 unit + 15 integration, real WS/SSE protocol tests)
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 
-# 前端 Lint / 单测 / 生产构建（16 个测试，覆盖 Markdown 序列化与 i18n）
+# Frontend lint / unit tests / production build (16 tests covering Markdown serialization and i18n)
 cd web
 bun run lint
 bun test tests
 bun run build
 ```
 
-端到端浏览器 QA 脚本在 `scripts/e2e.mjs`（Playwright/Chromium，覆盖多客户端实时合并、并发输入、端到端光标/正在输入/5 秒淡出/失焦隐藏、标题与大纲、header 对齐、剧透悬停/点击/5 秒重盖、删除线红色、分割线、右键格式菜单、工具栏/撤销重做、右键与工具栏上传图片、32px 方形缩略图、灯箱、「⋯」菜单下载/锁定/设置、弹窗滚动条与圆角、版本号与隐私说明页、SEO、锁定与解锁升级、私密 PIN、错误 PIN、PIN 轮换、SSE 降级与自动恢复、深色/移动端与删除流程，共 212 个断言，覆盖管理后台登录/文稿管理/回收站恢复/身份搜索/日志筛选/设置校验、文稿地址打开、成员管理与解除封禁、手机评论徽标与新评论动画、系统返回逐层关闭面板、下载二级浮层/面板、弹窗滚动条裁切、加载过渡、远端光标 300ms 动画等）：
+The end-to-end browser QA script lives in `scripts/e2e.mjs` (Playwright/Chromium; covers multi-client live merge, concurrent typing, cursors/typing/5-second fade/focus hiding/300ms label glide, headings and outline, header alignment and `/slug`-only display, spoilers/strikethrough/rules, context menu, toolbar/undo/redo, image upload and 32px thumbnails, lightbox zoom/pan, More menu downloads/locking/settings, modal scrolling and clipped corners, version/privacy, SEO, locking/unlock upgrades, private PINs/wrong PIN/PIN rotation, SSE fallback and recovery, dark/mobile layouts, admin login/documents/trash/identities/logs/settings validation, mobile document-address opener, member management and unban, mobile comment badge and pulse, layered system back, download secondary panels, loading transition, and deletion — **212 assertions**):
 
 ```bash
-# 1. 构建并启动一个使用空 DATA_DIR 的服务（推荐 3000 端口；管理员测试需要配置相同的 token）
+# 1. Start a fresh server with an empty DATA_DIR (port 3000; admin tests expect the same token)
 ADMIN_TOKEN=e2e-admin-token DATA_DIR=/tmp/writer-e2e-data BIND_ADDR=127.0.0.1:3000 ./target/debug/writer &
 
-# 2. 在已安装 Playwright + Chromium 的环境运行
-cd web && bun install && cd ..   # 若尚未安装前端依赖
+# 2. Run in an environment with Playwright + Chromium installed
+cd web && bun install && cd ..   # if dependencies are not installed yet
 E2E_BASE=http://127.0.0.1:3000 E2E_ADMIN_TOKEN=e2e-admin-token E2E_SHOTS=/tmp/writer-e2e-shots \
   PLAYWRIGHT_MODULE=playwright CHROME_PATH=/path/to/chrome \
   node scripts/e2e.mjs
 ```
 
-远程构建脚本 `scripts/remote.sh` 用于把工程同步到构建机执行重活（编译、测试、浏览器 QA）；默认读取环境变量 `WRITER_BUILD_HOST` 或本地 `.build-host`（已在 `.gitignore` 中忽略，不要提交构建机信息）。
+`scripts/remote.sh` syncs the repository to a remote build host for heavy tasks (compile, tests, browser QA); it reads `WRITER_BUILD_HOST` or local `.build-host` (gitignored — never commit build host details).
 
-## 目录结构
+## Repository layout
 
 ```
 src/
-  main.rs / lib.rs       启动、路由装配、后台清理、衍生物迁移、安全响应头
-  config.rs              环境配置与常量（uploads/ 与 .cache/ 路径）
-  db.rs                  SQLite 连接、迁移（0001–0004）、密钥
-  repo.rs                身份 / 文章 / 文档 / 附件 / 成员 SQL
-  crdt.rs                yrs 封装（Yjs update v1 编解码与状态重组）
-  realtime.rs            Room / 订阅者 / awareness 缓存 / 防抖持久化 / 事件枚举
-  auth.rs                指纹身份、Owner Cookie、PIN（Argon2）、HMAC 访问令牌、限流
-  routes/                身份、文章、附件与导出、WS/SSE、评论、历史、成员、管理后台、页面路由
-  markdown.rs            Markdown 快照 → 安全 HTML（SEO / 无 JS 首屏）
-  seo.rs                 head/OG/JSON-LD、robots.txt、sitemap.xml、公开页 HTML
-  native_doc.rs / zip.rs 原生快照与 ZIP 导出
+  main.rs / lib.rs       startup, router assembly, background cleanup, derivative migration, security headers
+  config.rs              environment config and constants (uploads/ and .cache/ paths)
+  db.rs                  SQLite connection, migrations (0001–0004), secrets
+  repo.rs                identity / article / document / attachment / member SQL
+  crdt.rs                yrs wrapper (Yjs update v1 encoding and state rebuild)
+  realtime.rs            Room / subscribers / awareness cache / debounced persistence / event enum
+  auth.rs                fingerprint identity, Owner cookie, PIN (Argon2), HMAC access tokens, rate limits
+  routes/                identity, articles, attachments/exports, WS/SSE, comments, history, members, admin, static pages
+  markdown.rs            Markdown snapshot → safe HTML (SEO / no-JS first paint)
+  seo.rs                 head/OG/JSON-LD, robots.txt, sitemap.xml, public page HTML
+  native_doc.rs / zip.rs native snapshot and ZIP export helpers
   audit.rs / models.rs / error.rs / state.rs
-migrations/0001–0004      初始化、媒体衍生物、协作功能、英文站点默认值
-tests/api.rs             后端集成测试（真实 TCP + reqwest + tokio-tungstenite + SSE）
+migrations/0001–0004     initial schema, media derivatives, collaboration features, English site defaults
+tests/api.rs             backend integration tests (real TCP + reqwest + tokio-tungstenite + SSE)
 web/
-  index.html             服务端注入标记与 SPA 入口
+  index.html             SPA shell and server-injected markers
   src/lib/               api / fingerprint / format / realtime / i18n / theme / site / backstack
-  src/lib/editor/        ProseMirror schema、input rules、Markdown 序列化、spoiler、图片、搜索、CollabEditor
-  src/components/        Svelte 5 组件（Workspace、LibraryPage、MePage、AdminPage、MembersDialog、HistoryDialog…）
-  src/app.css            Tailwind v4 + 设计 token、浅/深主题、响应式、动画
-  tests/                 markdown / i18n 单测（bun:test）
-docs/                    架构/部署/API/OpenAPI 与 README 截图
+  src/lib/editor/        ProseMirror schema, input rules, Markdown serializer, spoiler, image view, search, CollabEditor
+  src/components/        Svelte 5 components (Workspace, LibraryPage, MePage, AdminPage, MembersDialog, HistoryDialog…)
+  src/app.css            Tailwind v4 + design tokens, light/dark themes, responsive layout, animations
+  tests/                 markdown / i18n tests (bun:test)
+docs/                    deployment/API/OpenAPI docs and the README screenshot
 scripts/
-  remote.sh              同步到构建机执行命令
-  e2e.mjs                Playwright 端到端 QA（212 断言）
-  backup.sh / restore.sh SQLite 在线备份与恢复（含 uploads/ 与 .cache/）
-android/                 Kotlin + Compose 原生外壳 + 系统 WebView Android 客户端
+  remote.sh              sync to a remote build host and run a command
+  e2e.mjs                Playwright end-to-end QA (212 assertions)
+  backup.sh / restore.sh consistent SQLite backup and restore (includes uploads/ and .cache/)
+android/                 Kotlin + Compose native shell + system WebView Android client
 CHANGELOG.md / CHANGELOG.zh-CN.md / release-notes/
-VERSION                  版本号单一来源（当前 0.0.1）
+VERSION                  single source of truth for the version (currently 0.0.1)
 ```
 
-## 已知边界（当前版本有意不做 / 后续可加）
+## Known boundaries
 
-- **单进程**：房间与防抖持久化 worker 在进程内；不支持多实例水平扩展（单二进制 + SQLite 的目标部署形态）。
-- **Web 离线编辑合并**：已有 PWA manifest 与 Service Worker 壳缓存，但离线状态只提示“当前离线”，离线编辑后自动合并尚未实现。
-- **服务端首屏语言**：SPA 客户端界面支持中/英完整切换；Rust 直出的 SEO/404/隐私首屏仍以中文为主，切换语言后由 SPA 接管为所选语言。
-- **Android 客户端形态**：采用 Kotlin + Compose 原生外壳 + 系统 WebView（一套 Web 界面，双端一致）；离线页面、键盘/输入法动画由系统 WebView 决定；多服务器 Cookie 由 WebView 按域名隔离（同域名不同端口会共享 Cookie，身份与历史存储按 origin 隔离）。早期“完全原生编辑器 + 原生 Yjs CRDT”试验版已移除。
-- **公开目录**：没有 `/explore` 列表；公开可收录文章通过 `sitemap.xml` 与分享链接被发现。
-- **代码块高亮**：代码块只做等宽排版，不做语法着色。
-- **PIN 门状态**：停留在 PIN 门页面时，如果 Owner 把文章从私密改回公开或删除了文章，页面不会自动感知；刷新即可得到最新状态（已连接的实时成员会收到广播并自动跳转）。
-- **权限边界**：浏览器指纹仅用于昵称分配，可被伪造；真实权限依赖服务端签发的 HttpOnly Cookie 与随机令牌。
+- **Single process**: rooms and debounced persistence workers live in-process; horizontal scaling of multiple instances is not supported (single binary + SQLite is the intended deployment shape).
+- **Offline editing merge**: PWA manifest and Service Worker shell caching exist, but offline state only shows “offline”; merging offline edits automatically is not implemented yet.
+- **Server-rendered language**: the SPA fully supports Chinese/English switching; Rust-rendered SEO/404/privacy first paint is primarily Chinese and switches to the selected language once the SPA boots.
+- **Android client shape**: Kotlin + Compose shell + system WebView; offline pages and IME animations are handled by WebView; per-server cookies are isolated by origin in WebView (same host with different ports shares cookies, while identity/history storage is origin-scoped). The earlier pure-native editor/CRDT experiment was removed.
+- **No public directory**: there is no `/explore` index; indexable public articles are discovered through `sitemap.xml` and share links.
+- **Syntax highlighting**: code blocks use monospace styling without syntax coloring.
+- **PIN gate state**: while sitting on a PIN gate, changing the article back to public or deleting it from the Owner side does not update that screen automatically; refresh for the latest state (connected realtime members receive broadcasts and redirect automatically).
+- **Permission boundary**: browser fingerprints are only for nickname assignment and can be forged; real permissions rely on server-issued HttpOnly cookies and random tokens.
 
-## 安全说明
+## Security notes
 
-- 所有 Cookie 均为 `HttpOnly; SameSite=Lax; Path=/`，HTTPS 下加 `Secure`。
-- PIN 使用 Argon2 哈希存储；4 位 PIN 仅为轻量门禁，因此对错误尝试按「文章 + 客户端 IP」限流（5 次 / 10 分钟 → 锁定 10 分钟）；`TRUST_PROXY=true` 时才采信 `X-Forwarded-For`。
-- 私密访问令牌使用 HMAC-SHA256 签名并绑定文章、身份、PIN 版本与过期时间；修改 PIN / 转私密会递增版本使旧令牌失效。
-- 图片按魔数（PNG/JPEG/GIF/WebP）+ 尺寸校验，原图存于 `DATA_DIR/uploads/`、缩略图与预览存于 `DATA_DIR/.cache/`，均不可直接访问；公开文章图片可无 Cookie 读取，私密文章图片校验身份与访问令牌。
-- SEO 首屏只接受本文附件路径的图片和安全协议链接；其余 HTML 一律转义；快照限制 25 万字符。
-- 响应带 CSP（`script-src 'self'`、`connect-src 'self' ws: wss:` 等）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: strict-origin-when-cross-origin`、`Permissions-Policy`。
-- 日志不记录 Cookie、PIN、访问令牌与正文内容。
+- All cookies are `HttpOnly; SameSite=Lax; Path=/`, with `Secure` added on HTTPS.
+- PINs are stored as Argon2 hashes; 4-digit PINs are lightweight gates, so wrong attempts are rate-limited per article + client IP (5 attempts / 10 minutes → 10-minute lock); `X-Forwarded-For` is trusted only when `TRUST_PROXY=true`.
+- Private access tokens use HMAC-SHA256 bound to the article, identity, PIN version, and expiry; changing PIN or switching to private increments the version and invalidates old tokens.
+- Images are validated by magic bytes (PNG/JPEG/GIF/WebP) and dimensions; originals live in `DATA_DIR/uploads/` and derivatives in `DATA_DIR/.cache/`, neither directly web-accessible; public article images are fetchable without cookies, private images require identity/access tokens.
+- SEO rendering accepts only same-article attachment image URLs and safe link schemes; all other HTML is escaped; snapshots cap at 250,000 characters.
+- Responses include CSP (`script-src 'self'`, `connect-src 'self' ws: wss:`, etc.), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Permissions-Policy`.
+- Logs never record cookies, PINs, access tokens, or document bodies.
