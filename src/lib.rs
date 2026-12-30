@@ -300,17 +300,15 @@ pub async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error + Sen
     let local_addr = listener.local_addr()?;
     tracing::info!(%local_addr, "writer listening on http://{local_addr}");
     let mut shutdown_rx = state.shutdown.subscribe();
-    let mut serve = Box::pin(
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            wait_shutdown(&mut shutdown_rx).await;
-        })
-        .into_future(),
-    );
-    let mut signal = Box::pin(shutdown_signal(state.clone()));
+    let mut serve = std::pin::pin!(axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        wait_shutdown(&mut shutdown_rx).await;
+    })
+    .into_future(),);
+    let mut signal = std::pin::pin!(shutdown_signal(state.clone()));
     let result = tokio::select! {
         result = serve.as_mut() => result,
         _ = signal.as_mut() => {
