@@ -1,12 +1,12 @@
 import * as Y from "yjs";
 import { Awareness } from "y-protocols/awareness";
-import { EditorState, TextSelection } from "prosemirror-state";
-import { EditorView } from "prosemirror-view";
+import { EditorState, Plugin, TextSelection } from "prosemirror-state";
+import { DOMSerializer, Fragment, Slice } from "prosemirror-model";
+import { Decoration, DecorationSet, EditorView } from "prosemirror-view";
 import { keymap } from "prosemirror-keymap";
 import { baseKeymap, exitCode, toggleMark } from "prosemirror-commands";
 import {
   initProseMirrorDoc,
-  prosemirrorToYXmlFragment,
   redoCommand,
   undoCommand,
   yCursorPlugin,
@@ -15,11 +15,18 @@ import {
   yUndoPluginKey,
 } from "y-prosemirror";
 import { emptyDocument, isDocumentEmpty, schema } from "./schema.js";
+import { t } from "../i18n-core.js";
 import { createInputRulesPlugin } from "./inputRules.js";
-import { spoilerPlugin, toggleSpoilerAt } from "./spoiler.js";
+import {
+  hideSpoilerReveal,
+  revealSpoilerAt,
+  spoilerPlugin,
+  spoilerRevealIdInDom,
+} from "./spoiler.js";
 import {
   guardCommand,
   insertHardBreak,
+  insertHorizontalRule as insertHorizontalRuleCommand,
   isInBlockquote,
   maybeExitFenceOnEnter,
   setParagraph,
@@ -28,8 +35,10 @@ import {
   toggleHeading,
 } from "./commands.js";
 import { createImageNodeView } from "./imageView.js";
+import { parseMarkdown } from "./markdownImport.js";
+import { searchPlugin, searchPluginKey } from "./search.js";
 import { serializeMarkdown, serializeText } from "./markdown.js";
-import { normalizeLinkUrl } from "../format.js";
+import { normalizeLinkUrl, slugifyHeading } from "../format.js";
 import { REMOTE_ORIGIN } from "../syncOrigin.js";
 
 const CURSOR_FALLBACK_COLOR = "#B84A2B";
@@ -77,25 +86,27 @@ export class CollabEditor {
     this.onToolbarChange = options.onToolbarChange;
     this.onLocalChange = options.onLocalChange;
     this.onLinkRequest = options.onLinkRequest;
+    this.onSelectionChange = options.onSelectionChange;
+    this.onSlashRequest = options.onSlashRequest;
+    this.searchQuery = "";
+    this.searchMatches = [];
+    this.searchIndex = -1;
     this.editable = false;
     this.destroyed = false;
 
     this.ydoc = new Y.Doc();
     this.fragment = this.ydoc.getXmlFragment("prosemirror");
-    if (this.fragment.length === 0) {
-      prosemirrorToYXmlFragment(emptyDocument(), this.fragment);
-    }
-
-    let initial = initProseMirrorDoc(this.fragment, schema);
-    let pmDoc = initial.doc;
-    let mapping = initial.mapping;
+    // Never seed the shared fragment before the server sync arrives. A locally
+    // inserted placeholder paragraph would be merged into the authoritative
+    // Yjs document and add another blank line on every page load. The
+    // ProseMirror view starts from an in-memory empty paragraph; ySyncPlugin
+    // renders the server state on `sync_state` and only writes to Yjs once the
+    // user actually edits an empty document.
+    const initial = this.fragment.length > 0 ? initProseMirrorDoc(this.fragment, schema) : null;
+    let pmDoc = initial?.doc;
+    let mapping = initial?.mapping ?? new Map();
     if (!pmDoc || pmDoc.childCount === 0) {
-      // Defensive recovery for an unexpectedly empty/incompatible fragment.
-      const fallback = emptyDocument();
-      prosemirrorToYXmlFragment(fallback, this.fragment);
-      initial = initProseMirrorDoc(this.fragment, schema);
-      pmDoc = initial.doc && initial.doc.childCount > 0 ? initial.doc : fallback;
-      mapping = initial.mapping;
+      pmDoc = emptyDocument();
     }
 
     this.awareness = new Awareness(this.ydoc);
@@ -110,7 +121,44 @@ export class CollabEditor {
         selectionBuilder,
       }),
       yUndoPlugin(),
+      new Plugin({
+        props: {
+          decorations(state) {
+            const decorations = [];
+            const counts = new Map();
+            state.doc.descendants((node, pos) => {
+              if (node.type.name !== "heading") return;
+              const base = slugifyHeading(node.textContent);
+              const count = (counts.get(base) || 0) + 1;
+              counts.set(base, count);
+              const id = count === 1 ? base : `${base}-${count}`;
+              decorations.push(Decoration.node(pos, pos + node.nodeSize, { id }));
+            });
+            return DecorationSet.create(state.doc, decorations);
+          },
+        },
+      }),
       spoilerPlugin(),
+      searchPlugin(),
+      new Plugin({
+        props: {
+          handleTextInput: (view, from, to, text) => {
+            if (text !== "/" || !this.editable) return false;
+            const selection = view.state.selection;
+            if (!selection.empty) return false;
+            const $from = view.state.doc.resolve(from);
+            if ($from.parent.type !== schema.nodes.paragraph || $from.parent.textContent.length !== 0) {
+              return false;
+            }
+            const coords = view.coordsAtPos(from);
+            queueMicrotask(() => {
+              if (this.destroyed) return;
+              this.onSlashRequest?.({ x: coords.left, y: coords.bottom });
+            });
+            return false;
+          },
+        },
+      }),
       createInputRulesPlugin(),
       keymap({
         "Mod-b": guardCommand(isEditable, toggleMark(schema.marks.strong)),
@@ -158,7 +206,7 @@ export class CollabEditor {
         class: "ProseMirror writer-editor",
         spellcheck: "true",
         autocapitalize: "sentences",
-        "aria-label": "共享文档正文",
+        "aria-label": t("共享文档正文"),
         "aria-multiline": "true",
       },
       dispatchTransaction: (tr) => {
@@ -191,15 +239,58 @@ export class CollabEditor {
     };
     this.ydoc.on("update", this.docListener);
 
-    // Clicking a spoiler toggles a ProseMirror decoration that keeps it
-    // revealed while editing (decorations survive DOM re-renders).
+    // Clicking a spoiler reveals it via a ProseMirror decoration. Once the
+    // pointer leaves that spoiler, it is covered again 5 seconds later;
+    // returning the pointer before then cancels the timer.
+    this.spoilerHideTimers = new Map();
     this.spoilerClickHandler = (event) => {
       const target = event.target instanceof Element ? event.target.closest(".md-spoiler") : null;
       if (!target || !this.view?.dom.contains(target)) return;
+      const revealId = spoilerRevealIdInDom(target);
+      if (revealId) {
+        this.clearSpoilerTimer(revealId);
+        hideSpoilerReveal(this.view, revealId);
+        return;
+      }
       const coords = this.view.posAtCoords({ left: event.clientX, top: event.clientY });
-      if (coords) toggleSpoilerAt(this.view, coords.pos);
+      if (coords) revealSpoilerAt(this.view, coords.pos);
+    };
+    this.spoilerLeaveHandler = (event) => {
+      const target = event.target instanceof Element ? event.target.closest(".md-spoiler") : null;
+      if (!target || !this.view?.dom.contains(target)) return;
+      const related = event.relatedTarget;
+      if (related instanceof Node && target.contains(related)) return;
+      const revealId = spoilerRevealIdInDom(target);
+      if (revealId) this.scheduleSpoilerHide(revealId);
+    };
+    this.spoilerEnterHandler = (event) => {
+      const target = event.target instanceof Element ? event.target.closest(".md-spoiler") : null;
+      if (!target || !this.view?.dom.contains(target)) return;
+      const revealId = spoilerRevealIdInDom(target);
+      if (revealId) this.clearSpoilerTimer(revealId);
     };
     this.view.dom.addEventListener("click", this.spoilerClickHandler);
+    this.view.dom.addEventListener("mouseout", this.spoilerLeaveHandler);
+    this.view.dom.addEventListener("mouseover", this.spoilerEnterHandler);
+
+    // Clicking/tapping a link opens it in a new tab (desktop) or system
+    // browser (WebView shell). Editing the link text still works via the link
+    // toolbar button / right-click menu.
+    this.linkClickHandler = (event) => {
+      if (event.button !== 0) return;
+      const anchor = event.target instanceof Element ? event.target.closest("a.md-link") : null;
+      if (!anchor || !this.view?.dom.contains(anchor)) return;
+      const href = anchor.getAttribute("href") || "";
+      if (!/^https?:|^mailto:/i.test(href)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (href.toLowerCase().startsWith("mailto:")) {
+        window.location.href = href;
+        return;
+      }
+      window.open(href, "_blank", "noopener,noreferrer");
+    };
+    this.view.dom.addEventListener("click", this.linkClickHandler);
 
     // Switching tabs/windows does not always fire a DOM focusout on the
     // contenteditable, so explicitly clear the shared cursor on window blur.
@@ -219,6 +310,29 @@ export class CollabEditor {
 
   stopUndoCapture() {
     this.undoManager?.stopCapturing();
+  }
+
+  scheduleSpoilerHide(id) {
+    if (!id) return;
+    this.clearSpoilerTimer(id);
+    const timer = window.setTimeout(() => {
+      this.spoilerHideTimers.delete(id);
+      if (!this.destroyed && this.view) hideSpoilerReveal(this.view, id);
+    }, 5000);
+    this.spoilerHideTimers.set(id, timer);
+  }
+
+  clearSpoilerTimer(id) {
+    const timer = this.spoilerHideTimers.get(id);
+    if (timer) {
+      window.clearTimeout(timer);
+      this.spoilerHideTimers.delete(id);
+    }
+  }
+
+  clearSpoilerTimers() {
+    for (const timer of this.spoilerHideTimers.values()) window.clearTimeout(timer);
+    this.spoilerHideTimers.clear();
   }
 
   setEditable(value) {
@@ -282,7 +396,7 @@ export class CollabEditor {
     state.doc.forEach((node, offset) => {
       if (node.type === schema.nodes.heading) {
         const level = Math.min(3, Math.max(1, Number(node.attrs.level) || 1));
-        const text = node.textContent.replace(/\s+/g, " ").trim() || "无标题";
+        const text = node.textContent.replace(/\s+/g, " ").trim() || t("无标题");
         headings.push({ level, text, pos: offset });
       }
     });
@@ -298,6 +412,184 @@ export class CollabEditor {
       docEmpty: isDocumentEmpty(state.doc),
       charCount: state.doc.textContent.length,
     });
+    if (this.onSelectionChange) {
+      const { selection } = state;
+      if (!selection.empty && this.editable) {
+        try {
+          const start = this.view.coordsAtPos(selection.from);
+          const end = this.view.coordsAtPos(selection.to);
+          const top = Math.min(start.top, end.top);
+          const bottom = Math.max(start.bottom, end.bottom);
+          // Keep the toolbar fully inside the viewport and flip it below the
+          // selection when there is not enough room above (e.g. first line).
+          const halfWidth = 96;
+          const maxX = Math.max(halfWidth, window.innerWidth - halfWidth);
+          const x = Math.min(Math.max((start.left + end.right) / 2, halfWidth), maxX);
+          const toolbarRoom = 58;
+          const placeBelow = top < toolbarRoom && bottom + toolbarRoom < window.innerHeight;
+          this.onSelectionChange({
+            visible: true,
+            x,
+            y: placeBelow ? bottom : top,
+            below: placeBelow,
+          });
+        } catch {
+          this.onSelectionChange({ visible: false });
+        }
+      } else {
+        this.onSelectionChange({ visible: false });
+      }
+    }
+  }
+
+  hasSelection() {
+    return !!this.view && !this.view.state.selection.empty;
+  }
+
+  getCursorPos() {
+    return this.view?.state.selection.from ?? 0;
+  }
+
+  restoreCursorPos(pos) {
+    if (!this.view || !Number.isFinite(pos)) return;
+    const max = this.view.state.doc.content.size;
+    try {
+      const selection = TextSelection.near(this.view.state.doc.resolve(Math.max(0, Math.min(pos, max))));
+      if (selection) this.view.dispatch(this.view.state.tr.setSelection(selection));
+    } catch {
+      // Ignore stale positions after the document was shortened elsewhere.
+    }
+  }
+
+  /** Returns Markdown + HTML for the selected content, or the whole document when selection is empty. */
+  copyPayload() {
+    if (!this.view) return null;
+    const { state } = this.view;
+    const { from, to, empty } = state.selection;
+    if (empty) {
+      const container = document.createElement("div");
+      container.appendChild(DOMSerializer.fromSchema(schema).serializeFragment(state.doc.content));
+      return {
+        markdown: serializeMarkdown(state.doc),
+        html: container.innerHTML,
+        text: serializeText(state.doc),
+      };
+    }
+    const slice = state.doc.slice(from, to).content;
+    const container = document.createElement("div");
+    container.appendChild(DOMSerializer.fromSchema(schema).serializeFragment(slice));
+    const nodes = [];
+    let inline = [];
+    const flushInline = () => {
+      if (inline.length === 0) return;
+      nodes.push(schema.nodes.paragraph.create(null, inline));
+      inline = [];
+    };
+    slice.forEach((node) => {
+      if (node.isInline) {
+        inline.push(node);
+      } else {
+        flushInline();
+        nodes.push(node);
+      }
+    });
+    flushInline();
+    const temporal = schema.nodes.doc.create(
+      null,
+      nodes.length > 0 ? nodes : [schema.nodes.paragraph.create()],
+    );
+    return {
+      markdown: serializeMarkdown(temporal),
+      html: container.innerHTML,
+      text: state.doc.textBetween(from, to, "\n"),
+    };
+  }
+
+  insertMarkdown(markdown) {
+    if (!this.editable || !this.view) return false;
+    const parsed = parseMarkdown(markdown);
+    if (!parsed || parsed.childCount === 0) return false;
+    this.stopUndoCapture();
+    const nodes = [];
+    parsed.forEach((node) => nodes.push(node));
+    const slice = new Slice(Fragment.fromArray(nodes), 0, 0);
+    const tr = this.view.state.tr.replaceSelection(slice).scrollIntoView();
+    this.view.dispatch(tr);
+    this.stopUndoCapture();
+    this.view.focus();
+    return true;
+  }
+
+  deleteSlashBeforeCursor() {
+    if (!this.view) return false;
+    const { state } = this.view;
+    const { from, empty } = state.selection;
+    if (!empty || from <= 0) return false;
+    const before = state.doc.textBetween(Math.max(0, from - 1), from, "\u0000");
+    if (before !== "/") return false;
+    this.view.dispatch(state.tr.delete(from - 1, from));
+    return true;
+  }
+
+  search(query) {
+    if (!this.view) return { count: 0, index: -1 };
+    this.searchQuery = query;
+    const matches = [];
+    const lower = query.toLowerCase();
+    if (lower) {
+      this.view.state.doc.descendants((node, pos) => {
+        if (!node.isText) return;
+        const haystack = (node.text || "").toLowerCase();
+        let offset = 0;
+        while (offset <= haystack.length - lower.length) {
+          const found = haystack.indexOf(lower, offset);
+          if (found === -1) break;
+          matches.push({ from: pos + found, to: pos + found + lower.length });
+          offset = found + Math.max(1, lower.length);
+        }
+      });
+    }
+    this.searchMatches = matches;
+    this.searchIndex = matches.length > 0 ? 0 : -1;
+    this.applySearch();
+    return { count: matches.length, index: this.searchIndex };
+  }
+
+  searchStep(direction) {
+    if (!this.searchMatches.length) return { count: 0, index: -1 };
+    this.searchIndex =
+      (this.searchIndex + direction + this.searchMatches.length) % this.searchMatches.length;
+    this.applySearch();
+    return { count: this.searchMatches.length, index: this.searchIndex };
+  }
+
+  applySearch() {
+    if (!this.view) return;
+    this.view.dispatch(
+      this.view.state.tr.setMeta(searchPluginKey, {
+        query: this.searchQuery,
+        activeIndex: this.searchIndex,
+      }),
+    );
+    const active = this.searchMatches[this.searchIndex];
+    if (active) {
+      try {
+        const dom = this.view.domAtPos(active.from).node;
+        const element = dom.nodeType === 1 ? dom : dom.parentElement;
+        element?.scrollIntoView({ block: "center", behavior: "smooth" });
+      } catch {
+        // Scrolling is best-effort.
+      }
+    }
+  }
+
+  clearSearch() {
+    this.searchQuery = "";
+    this.searchMatches = [];
+    this.searchIndex = -1;
+    if (this.view) {
+      this.view.dispatch(this.view.state.tr.setMeta(searchPluginKey, { query: "", activeIndex: -1 }));
+    }
   }
 
   toggleMark(name) {
@@ -325,6 +617,14 @@ export class CollabEditor {
     this.stopUndoCapture();
     const dispatch = (tr) => this.view.dispatch(tr);
     command(this.view.state, dispatch, this.view);
+    this.stopUndoCapture();
+    this.view.focus();
+  }
+
+  insertHorizontalRule() {
+    if (!this.editable) return;
+    this.stopUndoCapture();
+    insertHorizontalRuleCommand(this.view.state, (tr) => this.view.dispatch(tr), this.view);
     this.stopUndoCapture();
     this.view.focus();
   }
@@ -470,7 +770,7 @@ export class CollabEditor {
     const imageType = schema.nodes.image;
     const node = imageType.create({
       src: attachment.url,
-      alt: attachment.filename || "图片",
+      alt: t("图片"),
       attachmentId: attachment.id || "",
       width: attachment.width || 0,
       height: attachment.height || 0,
@@ -497,6 +797,10 @@ export class CollabEditor {
     const info = this.view.posAtCoords({ left: x, top: y });
     if (!info) return;
     const { state } = this.view;
+    const current = state.selection;
+    // Right-clicking inside an existing selection keeps it, so the context
+    // menu's formatting buttons can act on the selected text.
+    if (!current.empty && info.pos >= current.from && info.pos <= current.to) return;
     try {
       const selection = TextSelection.near(state.doc.resolve(info.pos));
       if (selection) this.view.dispatch(state.tr.setSelection(selection));
@@ -510,7 +814,13 @@ export class CollabEditor {
     this.destroyed = true;
     this.ydoc.off("update", this.docListener);
     window.removeEventListener("blur", this.windowBlurHandler);
-    if (this.view?.dom) this.view.dom.removeEventListener("click", this.spoilerClickHandler);
+    if (this.spoilerHideTimers) this.clearSpoilerTimers();
+    if (this.view?.dom) {
+      this.view.dom.removeEventListener("click", this.spoilerClickHandler);
+      this.view.dom.removeEventListener("mouseout", this.spoilerLeaveHandler);
+      this.view.dom.removeEventListener("mouseover", this.spoilerEnterHandler);
+      this.view.dom.removeEventListener("click", this.linkClickHandler);
+    }
     this.view?.destroy();
     this.awareness.setLocalState(null);
   }

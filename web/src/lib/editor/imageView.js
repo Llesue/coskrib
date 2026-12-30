@@ -1,3 +1,6 @@
+import { imageVariantUrl } from "../format.js";
+import { t } from "../i18n-core.js";
+
 /**
  * Inline image node view: renders the attachment as a small rounded thumbnail
  * inside the text flow; clicking opens the lightbox, while ProseMirror still
@@ -15,18 +18,18 @@ export function createImageNodeView(openLightbox) {
     img.decoding = "async";
     img.loading = "lazy";
     img.alt = node.attrs.alt || "";
-    img.src = node.attrs.src;
+    img.src = imageVariantUrl(node.attrs.src, "thumb");
     dom.appendChild(img);
 
     const sync = (nextNode) => {
       dom.dataset.attachmentId = nextNode.attrs.attachmentId || "";
       dom.dataset.src = nextNode.attrs.src || "";
       dom.dataset.filename = nextNode.attrs.alt || "";
-      img.src = nextNode.attrs.src;
+      img.src = imageVariantUrl(nextNode.attrs.src, "thumb");
       img.alt = nextNode.attrs.alt || "";
       dom.title = nextNode.attrs.alt
-        ? `${nextNode.attrs.alt} · 点击查看大图`
-        : "点击查看大图";
+        ? t("{alt} · 点击查看大图", { alt: nextNode.attrs.alt })
+        : t("点击查看大图");
     };
     sync(node);
 
@@ -35,7 +38,7 @@ export function createImageNodeView(openLightbox) {
       event.stopPropagation();
       openLightbox({
         url: node.attrs.src,
-        filename: node.attrs.alt || "图片",
+        filename: node.attrs.alt || t("图片"),
         attachmentId: node.attrs.attachmentId || "",
         width: node.attrs.width || 0,
         height: node.attrs.height || 0,

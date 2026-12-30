@@ -7,7 +7,7 @@ plugins {
 }
 
 val versionFile = rootProject.file("../VERSION")
-val writerVersion = if (versionFile.exists()) versionFile.readText().trim() else "0.0.1-beta.1"
+val writerVersion = if (versionFile.exists()) versionFile.readText().trim() else "0.0.1"
 
 val keystorePropertiesFile = rootProject.file("keystore.properties")
 val keystoreProperties = Properties().apply {
@@ -17,7 +17,7 @@ val keystoreProperties = Properties().apply {
 }
 
 android {
-    namespace = "com.writer.app"
+    namespace = "com.coskrib.app"
     compileSdk {
         version = release(37) {
             minorApiLevel = 1
@@ -25,7 +25,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.writer.app"
+        applicationId = "com.coskrib.app"
         minSdk = 29
         targetSdk = 36
         versionCode = 1
@@ -56,8 +56,12 @@ android {
         }
         release {
             signingConfig = signingConfigs.findByName("release")
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
         }
     }
 
@@ -94,6 +98,8 @@ dependencies {
     implementation(libs.compose.ui.tooling.preview)
     implementation(libs.compose.material3)
     implementation(libs.compose.material.icons.core)
+    implementation(libs.zxing.core)
 
     debugImplementation(libs.compose.ui.tooling)
+    testImplementation(libs.junit)
 }

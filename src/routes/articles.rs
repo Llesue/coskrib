@@ -1,3 +1,4 @@
+use crate::audit::log_event;
 use crate::auth::{
     access_cookie, client_ip, hash_owner_token, hash_pin, is_owner_request, owner_cookie,
     pin_blocked_error, validate_pin, verify_pin, CurrentUser,
@@ -24,11 +25,14 @@ const RESERVED_SLUGS: &[&str] = &[
     "ws",
     "health",
     "new",
+    "privacy",
+    "admin",
     "favicon.ico",
     "robots.txt",
     "index.html",
     "og-default.png",
     "sitemap.xml",
+    "me",
 ];
 
 const ADJECTIVES: &[&str] = &[
@@ -97,7 +101,9 @@ pub struct CreateArticleBody {
 /// Owner and returns the one-time owner token (also set as an HttpOnly cookie).
 pub async fn create_article(
     State(state): State<AppState>,
-    CurrentUser(_user): CurrentUser,
+    CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(body): Json<CreateArticleBody>,
 ) -> ApiResult<Response> {
     let visibility = body
@@ -119,12 +125,17 @@ pub async fn create_article(
         validate_slug(slug)?;
     }
 
+    let pin_upgraded = body
+        .pin
+        .as_deref()
+        .map(|pin| pin.chars().count() > 4)
+        .unwrap_or(false);
     let pin_hash = if visibility == "private" {
         let pin = body.pin.unwrap_or_default();
         if !validate_pin(&pin) {
             return Err(ApiError::bad_request(
                 "invalid_pin",
-                "private articles require a 4-digit PIN",
+                "private articles require a 4-digit PIN or a 6-10 character alphanumeric password",
             ));
         }
         Some(hash_pin(pin).await?)
@@ -144,6 +155,9 @@ pub async fn create_article(
     let now = repo::now_secs();
     let visibility_for_db = visibility.clone();
     let owner_hash_for_db = owner_hash.clone();
+    let owner_identity_id = user.id.clone();
+    let actor_name = user.anon_name();
+    let ip_for_log = client_ip(&headers, Some(ConnectInfo(addr)), state.config.trust_proxy);
 
     let article = state
         .db
@@ -179,8 +193,8 @@ pub async fn create_article(
             };
             let id = repo::random_hex(8);
             tx.execute(
-                "INSERT INTO articles (id, slug, owner_hash, visibility, pin_hash, pin_version, locked, indexable, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 1, ?7, ?7)",
+                "INSERT INTO articles (id, slug, owner_hash, visibility, pin_hash, pin_version, locked, indexable, created_at, updated_at, owner_identity_id, pin_upgraded)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 1, ?7, ?7, ?8, ?9)",
                 params![
                     id,
                     slug,
@@ -188,10 +202,24 @@ pub async fn create_article(
                     visibility_for_db,
                     pin_hash,
                     pin_version,
-                    now
+                    now,
+                    owner_identity_id,
+                    if pin_upgraded { 1 } else { 0 }
                 ],
             )?;
             repo::create_document(&tx, &id, now)?;
+            repo::add_member(&tx, &id, &owner_identity_id, now)?;
+            log_event(
+                &tx,
+                Some(&id),
+                Some(&slug),
+                Some(&owner_identity_id),
+                Some(&actor_name),
+                Some(&ip_for_log),
+                "article_created",
+                "info",
+                &format!("visibility={visibility}"),
+            )?;
             tx.commit()?;
             Ok(Article {
                 id,
@@ -202,8 +230,13 @@ pub async fn create_article(
                 pin_version,
                 locked: false,
                 indexable: true,
+                deleted_at: None,
+                owner_identity_id: Some(owner_identity_id),
+                pin_upgraded,
                 created_at: now,
                 updated_at: now,
+                owner_tokens: Vec::new(),
+                share_tokens: Vec::new(),
             })
         })
         .await?;
@@ -236,8 +269,11 @@ pub async fn get_article(
         .db
         .call(move |conn| repo::load_document(conn, &article.id))
         .await?;
+    if !access.article.is_private() {
+        crate::routes::history::record_visit_for_article(&state, &access.article, &user.id).await;
+    }
     Ok(Json(ArticleStateDto {
-        article: access.article.public_dto(access.is_owner, access.is_member),
+        article: access.public_dto(),
         me: MeDto::from(&user),
         document: DocumentSnapshotDto {
             markdown: document.content_md,
@@ -263,18 +299,22 @@ pub async fn unlock_article(
     Json(body): Json<UnlockBody>,
 ) -> ApiResult<Response> {
     let article = state.fetch_article(&slug).await?;
+    state.ensure_not_banned(&article, &user).await?;
     if is_owner_request(&article, &headers) || !article.is_private() {
         return Ok(Json(json!({ "ok": true })).into_response());
     }
     if !validate_pin(&body.pin) {
         return Err(ApiError::bad_request(
             "invalid_pin_format",
-            "PIN must be exactly 4 digits",
+            "PIN must be 4 digits or a 6-10 character alphanumeric password",
         ));
     }
 
     let client = client_ip(&headers, Some(ConnectInfo(addr)), state.config.trust_proxy);
     if let Err(retry_after) = state.pin_limiter.check(&article.id, &client) {
+        return Err(pin_blocked_error(retry_after));
+    }
+    if let Err(retry_after) = state.pin_limiter.check_global(&article.id) {
         return Err(pin_blocked_error(retry_after));
     }
     let Some(pin_hash) = article.pin_hash.clone() else {
@@ -283,9 +323,58 @@ pub async fn unlock_article(
     };
     if !verify_pin(body.pin, pin_hash).await {
         state.pin_limiter.record_failure(&article.id, &client);
+        state.pin_limiter.record_global_failure(&article.id);
+        let _ = state
+            .db
+            .call({
+                let article_id = article.id.clone();
+                let slug = article.slug.clone();
+                let identity_id = user.id.clone();
+                let actor = user.anon_name();
+                let ip = client.clone();
+                move |conn| {
+                    log_event(
+                        conn,
+                        Some(&article_id),
+                        Some(&slug),
+                        Some(&identity_id),
+                        Some(&actor),
+                        Some(&ip),
+                        "pin_failed",
+                        "warning",
+                        "incorrect PIN/password",
+                    )?;
+                    Ok(())
+                }
+            })
+            .await;
         return Err(ApiError::unauthorized("invalid_pin", "incorrect PIN"));
     }
     state.pin_limiter.record_success(&article.id, &client);
+    let _ = state
+        .db
+        .call({
+            let article_id = article.id.clone();
+            let slug = article.slug.clone();
+            let identity_id = user.id.clone();
+            let actor = user.anon_name();
+            let ip = client.clone();
+            move |conn| {
+                log_event(
+                    conn,
+                    Some(&article_id),
+                    Some(&slug),
+                    Some(&identity_id),
+                    Some(&actor),
+                    Some(&ip),
+                    "pin_unlocked",
+                    "info",
+                    "PIN/password accepted",
+                )?;
+                Ok(())
+            }
+        })
+        .await;
 
     if !article.locked {
         let article_id = article.id.clone();
@@ -317,6 +406,7 @@ pub async fn claim_article(
 ) -> ApiResult<Response> {
     let article = state.fetch_article(&slug).await?;
     state.check_view_access(&article, &user, &headers)?;
+    state.ensure_not_banned(&article, &user).await?;
     if article.owner_hash.is_some() {
         return Err(ApiError::conflict(
             "already_owned",
@@ -329,13 +419,16 @@ pub async fn claim_article(
     let article_id = article.id.clone();
     let slug_for_lookup = article.slug.clone();
     let now = repo::now_secs();
+    let owner_identity = user.id.clone();
+    let actor = user.anon_name();
+    let ip = client_ip(&headers, None, state.config.trust_proxy);
     let updated = state
         .db
         .call(move |conn| {
             let changed = conn.execute(
-                "UPDATE articles SET owner_hash = ?1, updated_at = ?2
+                "UPDATE articles SET owner_hash = ?1, owner_identity_id = ?4, updated_at = ?2
                  WHERE id = ?3 AND owner_hash IS NULL",
-                params![owner_hash, now, article_id],
+                params![owner_hash, now, article_id, owner_identity],
             )?;
             if changed == 0 {
                 return Err(ApiError::conflict(
@@ -343,9 +436,22 @@ pub async fn claim_article(
                     "this article already has an owner",
                 ));
             }
-            repo::find_article_by_slug(conn, &slug_for_lookup)
+            repo::add_member(conn, &article_id, &owner_identity, now)?;
+            let updated = repo::find_article_by_slug(conn, &slug_for_lookup)
                 .map_err(ApiError::from)?
-                .ok_or_else(|| ApiError::not_found("not_found", "article not found"))
+                .ok_or_else(|| ApiError::not_found("not_found", "article not found"))?;
+            log_event(
+                conn,
+                Some(&updated.id),
+                Some(&updated.slug),
+                Some(&owner_identity),
+                Some(&actor),
+                Some(&ip),
+                "article_claimed",
+                "info",
+                "owner claimed article",
+            )?;
+            Ok(updated)
         })
         .await?;
 
@@ -363,7 +469,7 @@ pub async fn claim_article(
 
     let mut response = Json(json!({
         "ownerToken": owner_token,
-        "article": updated.public_dto(true, false),
+        "article": updated.public_dto_with_role(true, false, "owner"),
     }))
     .into_response();
     append_set_cookie(
@@ -386,7 +492,7 @@ pub struct PatchArticleBody {
 pub async fn patch_article(
     State(state): State<AppState>,
     Path(slug): Path<String>,
-    CurrentUser(_user): CurrentUser,
+    CurrentUser(user): CurrentUser,
     headers: HeaderMap,
     Json(body): Json<PatchArticleBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
@@ -422,7 +528,7 @@ pub async fn patch_article(
         if !validate_pin(pin) {
             return Err(ApiError::bad_request(
                 "invalid_pin",
-                "PIN must be exactly 4 digits",
+                "PIN must be 4 digits or a 6-10 character alphanumeric password",
             ));
         }
     }
@@ -435,11 +541,16 @@ pub async fn patch_article(
     if target_private && !was_private && body.pin.is_none() {
         return Err(ApiError::bad_request(
             "pin_required",
-            "switching to private requires a 4-digit PIN",
+            "switching to private requires a 4-digit PIN or password",
         ));
     }
 
     let pin_provided = body.pin.is_some();
+    let pin_upgraded = if let Some(pin) = body.pin.as_deref() {
+        pin.chars().count() > 4
+    } else {
+        article.pin_upgraded
+    };
     let pin_hash = if target_private {
         match body.pin {
             Some(pin) => Some(hash_pin(pin).await?),
@@ -460,14 +571,21 @@ pub async fn patch_article(
     let now = repo::now_secs();
 
     let article_id = article.id.clone();
+    let article_slug = article.slug.clone();
+    let actor_id = user.id.clone();
+    let actor_name = user.anon_name();
+    let ip = client_ip(&headers, None, state.config.trust_proxy);
     let visibility_for_row = target_visibility.clone();
+    let summary = format!(
+        "visibility={target_visibility} locked={locked} indexable={indexable} pinChanged={pin_changed} pinUpgraded={pin_upgraded}"
+    );
     let updated = state
         .db
         .call(move |conn| {
             let changed = conn.execute(
                 "UPDATE articles
                  SET visibility = ?1, pin_hash = ?2, pin_version = ?3, locked = ?4,
-                     indexable = ?5, updated_at = ?6
+                     indexable = ?5, updated_at = ?6, pin_upgraded = ?8
                  WHERE id = ?7",
                 params![
                     visibility_for_row,
@@ -476,15 +594,32 @@ pub async fn patch_article(
                     if locked { 1 } else { 0 },
                     if indexable { 1 } else { 0 },
                     now,
-                    article_id
+                    article_id,
+                    if pin_upgraded { 1 } else { 0 }
                 ],
             )?;
             if changed == 0 {
                 return Err(ApiError::not_found("not_found", "article not found"));
             }
-            repo::find_article_by_id(conn, &article_id)
+            let updated = repo::find_article_by_id(conn, &article_id)
                 .map_err(ApiError::from)?
-                .ok_or_else(|| ApiError::not_found("not_found", "article not found"))
+                .ok_or_else(|| ApiError::not_found("not_found", "article not found"))?;
+            log_event(
+                conn,
+                Some(&article_id),
+                Some(&article_slug),
+                Some(&actor_id),
+                Some(&actor_name),
+                Some(&ip),
+                if pin_provided && target_private {
+                    "pin_changed"
+                } else {
+                    "settings_changed"
+                },
+                "info",
+                &summary,
+            )?;
+            Ok(updated)
         })
         .await?;
 
@@ -503,7 +638,7 @@ pub async fn patch_article(
     }
 
     Ok(Json(json!({
-        "article": updated.public_dto(true, false),
+        "article": updated.public_dto_with_role(true, false, "owner"),
     })))
 }
 
@@ -513,10 +648,12 @@ pub struct DeleteArticleBody {
 }
 
 /// DELETE /api/articles/{slug} — Owner-only, requires `confirm == slug`.
+/// Soft-deletes the article: it disappears from every query immediately and is
+/// purged together with its uploads after 30 days unless restored.
 pub async fn delete_article(
     State(state): State<AppState>,
     Path(slug): Path<String>,
-    CurrentUser(_user): CurrentUser,
+    CurrentUser(user): CurrentUser,
     headers: HeaderMap,
     Json(body): Json<DeleteArticleBody>,
 ) -> ApiResult<StatusCode> {
@@ -535,20 +672,37 @@ pub async fn delete_article(
     }
 
     let article_id = article.id.clone();
+    let article_slug = article.slug.clone();
+    let actor_id = user.id.clone();
+    let actor = user.display_name();
+    let ip = client_ip(&headers, None, state.config.trust_proxy);
+    let now = repo::now_secs();
     state
         .db
         .call(move |conn| {
-            conn.execute("DELETE FROM articles WHERE id = ?1", [&article_id])?;
+            let changed = conn.execute(
+                "UPDATE articles SET deleted_at = ?1, updated_at = ?1
+                 WHERE id = ?2 AND deleted_at IS NULL",
+                params![now, article_id],
+            )?;
+            if changed == 0 {
+                return Err(ApiError::not_found("not_found", "article not found"));
+            }
+            log_event(
+                conn,
+                Some(&article_id),
+                Some(&article_slug),
+                Some(&actor_id),
+                Some(&actor),
+                Some(&ip),
+                "article_deleted",
+                "info",
+                "article moved to trash",
+            )?;
             Ok(())
         })
         .await?;
 
-    let uploads_dir = state.config.uploads_dir().join(&article.id);
-    match tokio::fs::remove_dir_all(&uploads_dir).await {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => tracing::warn!(error = %err, "failed to remove uploads directory"),
-    }
     state
         .rooms
         .close_article(&article.id, ServerEvent::ArticleDeleted);

@@ -1,14 +1,16 @@
+use crate::auth::{cookie_value, IDENTITY_COOKIE};
 use crate::models::DocumentRow;
 use crate::repo;
 use crate::seo;
 use crate::state::AppState;
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use rust_embed::RustEmbed;
 use serde_json::json;
+use std::net::SocketAddr;
 
 #[derive(RustEmbed)]
 #[folder = "web/dist/"]
@@ -56,12 +58,12 @@ fn asset_response(path: &str) -> Option<Response> {
 }
 
 /// Injects server-generated head tags and body into the Vite-built
-/// `index.html` template. Markers: `<title>Writer</title>` and
+/// `index.html` template. Markers: `<title>Coskrib</title>` and
 /// `<div id="root"></div>`.
 pub fn build_shell(head: &str, root: &str) -> Option<String> {
     let file = Assets::get("index.html")?;
     let template = String::from_utf8_lossy(&file.data);
-    let with_head = template.replace("<title>Writer</title>", head);
+    let with_head = template.replace("<title>Coskrib</title>", head);
     let with_root = with_head.replace(
         "<div id=\"root\"></div>",
         &format!("<div id=\"root\">{root}</div>"),
@@ -96,7 +98,12 @@ fn shell_response(status: StatusCode, head: &str, root: &str) -> Response {
 /// Page fallback: serves embedded assets, real SSR HTML for public articles and
 /// SPA shells for the interactive routes. Unknown API paths get JSON 404s and
 /// unknown pages get a real 404 status.
-pub async fn page_handler(State(state): State<AppState>, uri: Uri, headers: HeaderMap) -> Response {
+pub async fn page_handler(
+    State(state): State<AppState>,
+    uri: Uri,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
     let path = uri.path();
     if path == "/api" || path.starts_with("/api/") {
         return api_not_found();
@@ -113,6 +120,19 @@ pub async fn page_handler(State(state): State<AppState>, uri: Uri, headers: Head
     let normalized = trimmed.trim_end_matches('/');
     if normalized == "new" {
         let mut response = shell_response(StatusCode::OK, &seo::new_page_head(), "");
+        seo::noindex_header(&mut response);
+        return response;
+    }
+    if normalized == "privacy" {
+        return shell_response(StatusCode::OK, &seo::privacy_head(), &seo::privacy_body());
+    }
+    if normalized == "admin" {
+        let mut response = shell_response(StatusCode::OK, &seo::admin_head(), "");
+        seo::noindex_header(&mut response);
+        return response;
+    }
+    if normalized == "me" {
+        let mut response = shell_response(StatusCode::OK, &seo::me_head(), "");
         seo::noindex_header(&mut response);
         return response;
     }
@@ -171,6 +191,9 @@ pub async fn page_handler(State(state): State<AppState>, uri: Uri, headers: Head
         content_text: String::new(),
         updated_at: article.updated_at,
     });
+    let visitor_key =
+        cookie_value(&headers, IDENTITY_COOKIE).unwrap_or_else(|| addr.ip().to_string());
+    crate::routes::history::record_visit_for_article(&state, &article, &visitor_key).await;
     let base = seo::base_url(&state, &headers);
     let page = seo::render_public_page(&article, &document, &base);
     let mut response = shell_response(StatusCode::OK, &page.head, &page.body);

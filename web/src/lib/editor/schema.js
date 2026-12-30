@@ -76,6 +76,13 @@ export const schema = new Schema({
         ];
       },
     },
+    horizontal_rule: {
+      group: "block",
+      parseDOM: [{ tag: "hr" }],
+      toDOM() {
+        return ["hr", { class: "md-hr" }];
+      },
+    },
     text: { group: "inline" },
     image: {
       inline: true,

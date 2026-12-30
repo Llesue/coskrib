@@ -1,0 +1,16 @@
+{
+  "name": "Coskrib",
+  "short_name": "Coskrib",
+  "description": "一张实时的共享纸：多人同时编辑同一篇文档",
+  "start_url": "/main",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f1ecdf",
+  "theme_color": "#f1ecdf",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

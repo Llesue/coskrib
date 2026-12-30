@@ -74,6 +74,25 @@ export function maybeExitFenceOnEnter(state, dispatch) {
   return true;
 }
 
+/** Inserts a horizontal rule after the current top-level block and moves the cursor into a fresh paragraph below it. */
+export function insertHorizontalRule(state, dispatch) {
+  const { $from } = state.selection;
+  if (!$from.parent.isTextblock) return false;
+  let depth = $from.depth;
+  while (depth > 1) depth -= 1;
+  if (!$from.node(depth).type.isBlock) return false;
+  const pos = $from.after(depth);
+  if (dispatch) {
+    const tr = state.tr.insert(pos, [
+      schema.nodes.horizontal_rule.create(),
+      schema.nodes.paragraph.create(),
+    ]);
+    tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 2), 1));
+    dispatch(tr.scrollIntoView());
+  }
+  return true;
+}
+
 export function insertHardBreak(state, dispatch) {
   const { $from } = state.selection;
   const node = schema.nodes.hard_break.create();

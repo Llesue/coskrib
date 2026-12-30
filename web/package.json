@@ -1,7 +1,7 @@
 {
   "name": "writer-web",
   "private": true,
-  "version": "0.0.1-beta.1",
+  "version": "0.0.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -21,6 +21,7 @@
     "prosemirror-model": "1.26.0",
     "prosemirror-state": "1.4.4",
     "prosemirror-view": "1.46.0",
+    "qrcode": "1.5.4",
     "svelte": "5.63.0",
     "y-protocols": "1.0.7",
     "y-prosemirror": "1.3.7",

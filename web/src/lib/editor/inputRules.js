@@ -1,4 +1,5 @@
 import { InputRule, inputRules, wrappingInputRule } from "prosemirror-inputrules";
+import { TextSelection } from "prosemirror-state";
 import { isSafeLinkUrl } from "../format.js";
 import { schema } from "./schema.js";
 
@@ -45,8 +46,29 @@ function headingInputRule() {
     const $start = state.doc.resolve(start);
     if ($start.parent.type !== schema.nodes.paragraph) return null;
     const level = match[1].length;
+    const before = $start.before();
     const node = schema.nodes.heading.create({ level });
-    return state.tr.replaceWith($start.before(), $start.after(), node);
+    const tr = state.tr.replaceWith(before, $start.after(), node);
+    // Keep the caret inside the new empty heading instead of letting the
+    // replacement map it to the position after the heading (next line).
+    tr.setSelection(TextSelection.create(tr.doc, before + 1));
+    return tr;
+  });
+}
+
+/** Typing `----`, `***` or `___` on its own line inserts a horizontal rule. */
+function horizontalRuleInputRule() {
+  return new InputRule(/^(?:----|\*\*\*|___)$/, (state, match, start) => {
+    const $start = state.doc.resolve(start);
+    if ($start.parent.type !== schema.nodes.paragraph) return null;
+    const before = $start.before();
+    const after = $start.after();
+    const tr = state.tr.replaceWith(before, after, [
+      schema.nodes.horizontal_rule.create(),
+      schema.nodes.paragraph.create(),
+    ]);
+    tr.setSelection(TextSelection.near(tr.doc.resolve(before + 2), 1));
+    return tr;
   });
 }
 
@@ -67,6 +89,7 @@ export function createInputRulesPlugin() {
     wrappingInputRule(/^\s*>\s$/, schema.nodes.blockquote),
     codeBlockInputRule(),
     headingInputRule(),
+    horizontalRuleInputRule(),
   ];
   return inputRules({ rules });
 }

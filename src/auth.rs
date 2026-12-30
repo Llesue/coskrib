@@ -11,6 +11,7 @@ use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use hmac::{Hmac, Mac};
+use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -27,7 +28,8 @@ const PIN_BLOCK: Duration = Duration::from_secs(10 * 60);
 
 type HmacSha256 = Hmac<Sha256>;
 
-pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+pub fn cookie_values(headers: &HeaderMap, name: &str) -> Vec<String> {
+    let mut values = Vec::new();
     for header in headers.get_all(axum::http::header::COOKIE).iter() {
         let Ok(raw) = header.to_str() else {
             continue;
@@ -35,12 +37,19 @@ pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
         for part in raw.split(';') {
             if let Some((key, value)) = part.trim().split_once('=') {
                 if key.trim() == name {
-                    return Some(value.trim().to_string());
+                    let value = value.trim();
+                    if !value.is_empty() {
+                        values.push(value.to_string());
+                    }
                 }
             }
         }
     }
-    None
+    values
+}
+
+pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    cookie_values(headers, name).into_iter().next()
 }
 
 pub fn make_cookie(name: &str, value: &str, max_age_secs: i64, secure: bool) -> String {
@@ -75,6 +84,19 @@ pub fn owner_cookie_name(article_id: &str) -> String {
 
 pub fn access_cookie_name(article_id: &str) -> String {
     format!("wr_p_{article_id}")
+}
+
+pub fn share_cookie_name(article_id: &str) -> String {
+    format!("wr_s_{article_id}")
+}
+
+pub fn share_cookie(article_id: &str, token: &str, secure: bool) -> String {
+    make_cookie(
+        &share_cookie_name(article_id),
+        token,
+        ACCESS_COOKIE_TTL_SECS,
+        secure,
+    )
 }
 
 pub fn owner_cookie(article_id: &str, owner_token: &str, secure: bool) -> String {
@@ -117,26 +139,86 @@ fn owner_token_matches(token: &str, stored_hash: &str) -> bool {
     constant_time_eq(&actual, &expected)
 }
 
-pub fn is_owner_request(article: &Article, headers: &HeaderMap) -> bool {
-    let Some(stored_hash) = article.owner_hash.as_deref() else {
-        return false;
-    };
+fn owner_token_matches_article(article: &Article, token: &str) -> bool {
+    if article
+        .owner_hash
+        .as_deref()
+        .is_some_and(|hash| owner_token_matches(token, hash))
+    {
+        return true;
+    }
+    article
+        .owner_tokens
+        .iter()
+        .any(|hash| owner_token_matches(token, hash))
+}
+
+/// Returns the SHA-256 hashes of every owner credential presented by the
+/// request (header and any duplicate cookies), used to identify the current
+/// device in the owner-device list.
+pub fn owner_request_hash_matches(article: &Article, headers: &HeaderMap) -> Vec<String> {
+    let mut tokens = Vec::new();
     if let Some(token) = headers
         .get(OWNER_HEADER)
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        if owner_token_matches(token, stored_hash) {
+        tokens.push(token.to_string());
+    }
+    tokens.extend(cookie_values(headers, &owner_cookie_name(&article.id)));
+    tokens
+        .into_iter()
+        .filter(|token| owner_token_matches_article(article, token))
+        .map(|token| hash_owner_token(&token))
+        .collect()
+}
+
+pub fn is_owner_request(article: &Article, headers: &HeaderMap) -> bool {
+    if article.owner_hash.is_none() && article.owner_tokens.is_empty() {
+        return false;
+    }
+    if let Some(token) = headers
+        .get(OWNER_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if owner_token_matches_article(article, token) {
             return true;
         }
     }
-    if let Some(token) = cookie_value(headers, &owner_cookie_name(&article.id)) {
-        if owner_token_matches(&token, stored_hash) {
+    for token in cookie_values(headers, &owner_cookie_name(&article.id)) {
+        if owner_token_matches_article(article, &token) {
             return true;
         }
     }
     false
+}
+
+/// Returns the share-link role (`read` or `comment`) carried by a valid share
+/// cookie for this article, if any.
+pub fn share_role_for_request(article: &Article, headers: &HeaderMap) -> Option<String> {
+    if article.share_tokens.is_empty() {
+        return None;
+    }
+    for token in cookie_values(headers, &share_cookie_name(&article.id)) {
+        let actual = Sha256::digest(token.as_bytes());
+        for share in &article.share_tokens {
+            if let Ok(expected) = hex::decode(&share.hash) {
+                if constant_time_eq(&actual, &expected) {
+                    return Some(share.role.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Stable per-day hashed visitor identifier for public visit stats.
+pub fn visit_hash(secret: &[u8; 32], article_id: &str, day: i64, visitor: &str) -> String {
+    let payload = format!("visit:v1|{article_id}|{day}|{visitor}");
+    hex::encode(hmac_sign(secret, &payload))
 }
 
 fn hmac_sign(secret: &[u8; 32], payload: &str) -> Vec<u8> {
@@ -197,8 +279,28 @@ pub fn access_cookie_valid(
     access_token_valid(&state.secret, article, &identity.id, &token)
 }
 
+/// Accepts the classic 4-digit PIN or an upgraded 6-10 character alphanumeric
+/// password containing at least one letter and one digit.
 pub fn validate_pin(pin: &str) -> bool {
-    pin.len() == 4 && pin.bytes().all(|byte| byte.is_ascii_digit())
+    if pin.len() == 4 && pin.bytes().all(|byte| byte.is_ascii_digit()) {
+        return true;
+    }
+    let length = pin.chars().count();
+    if !(6..=10).contains(&length) {
+        return false;
+    }
+    let mut has_letter = false;
+    let mut has_digit = false;
+    for byte in pin.bytes() {
+        if byte.is_ascii_alphabetic() {
+            has_letter = true;
+        } else if byte.is_ascii_digit() {
+            has_digit = true;
+        } else {
+            return false;
+        }
+    }
+    has_letter && has_digit
 }
 
 pub async fn hash_pin(pin: String) -> ApiResult<String> {
@@ -279,15 +381,72 @@ struct Attempt {
     blocked_until: Option<Instant>,
 }
 
-/// In-memory PIN brute-force protection keyed by (article, client IP).
+/// In-memory PIN brute-force protection keyed by (article, client IP), plus a
+/// per-article cross-IP counter that triggers a global backoff after abuse.
 #[derive(Default)]
 pub struct PinRateLimiter {
     attempts: Mutex<HashMap<(String, String), Attempt>>,
+    global_attempts: Mutex<HashMap<String, Attempt>>,
 }
 
 impl PinRateLimiter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn check_global(&self, article_id: &str) -> Result<(), u64> {
+        let mut guard = match self.global_attempts.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let now = Instant::now();
+        let Some(attempt) = guard.get_mut(article_id) else {
+            return Ok(());
+        };
+        if let Some(until) = attempt.blocked_until {
+            if until > now {
+                return Err(until.duration_since(now).as_secs().max(1));
+            }
+            guard.remove(article_id);
+            return Ok(());
+        }
+        if let Some(start) = attempt.window_start {
+            if now.duration_since(start) > PIN_WINDOW {
+                guard.remove(article_id);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn record_global_failure(&self, article_id: &str) {
+        let mut guard = match self.global_attempts.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let now = Instant::now();
+        let attempt = guard.entry(article_id.to_string()).or_default();
+        match attempt.window_start {
+            Some(start) if now.duration_since(start) <= PIN_WINDOW => {}
+            _ => {
+                attempt.fails = 0;
+                attempt.window_start = Some(now);
+                attempt.blocked_until = None;
+            }
+        }
+        attempt.fails = attempt.fails.saturating_add(1);
+        // 12 failures across any IPs in 10 minutes: block non-owner unlocks.
+        if attempt.fails >= 12 {
+            attempt.blocked_until = Some(now + PIN_BLOCK);
+        }
+        if guard.len() > 2_000 {
+            guard.retain(|_, attempt| match attempt.blocked_until {
+                Some(until) => until > now,
+                None => attempt
+                    .window_start
+                    .map(|start| now.duration_since(start) <= PIN_WINDOW)
+                    .unwrap_or(false),
+            });
+        }
     }
 
     pub fn check(&self, article_id: &str, ip: &str) -> Result<(), u64> {
@@ -363,15 +522,63 @@ impl FromRequestParts<AppState> for CurrentUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let Some(identity_id) = cookie_value(&parts.headers, IDENTITY_COOKIE) else {
+        if let Some(identity_id) = cookie_value(&parts.headers, IDENTITY_COOKIE) {
+            let identity = state
+                .db
+                .call(move |conn| {
+                    repo::load_identity(conn, &identity_id)
+                        .map_err(ApiError::from)?
+                        .ok_or_else(|| {
+                            ApiError::unauthorized(
+                                "identity_required",
+                                "browser identity is not initialized",
+                            )
+                        })
+                })
+                .await?;
+            return Ok(CurrentUser(identity));
+        }
+        let bearer = parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| {
+                value
+                    .strip_prefix("Bearer ")
+                    .or_else(|| value.strip_prefix("bearer "))
+            })
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let Some(bearer) = bearer else {
             return Err(ApiError::unauthorized(
                 "identity_required",
                 "browser identity is not initialized",
             ));
         };
+        let token_hash = hash_owner_token(&bearer);
         let identity = state
             .db
             .call(move |conn| {
+                let identity_id: Option<String> = conn
+                    .query_row(
+                        "SELECT identity_id FROM device_tokens
+                         WHERE token_hash = ?1 AND revoked_at IS NULL",
+                        [&token_hash],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(ApiError::from)?;
+                let Some(identity_id) = identity_id else {
+                    return Err(ApiError::unauthorized(
+                        "identity_required",
+                        "invalid device token",
+                    ));
+                };
+                conn.execute(
+                    "UPDATE device_tokens SET last_seen_at = ?1 WHERE token_hash = ?2",
+                    rusqlite::params![repo::now_secs(), token_hash],
+                )?;
                 repo::load_identity(conn, &identity_id)
                     .map_err(ApiError::from)?
                     .ok_or_else(|| {
@@ -391,11 +598,22 @@ pub struct ArticleAccess {
     pub article: Article,
     pub is_owner: bool,
     pub is_member: bool,
+    /// `owner`, `editor`, `comment` or `viewer`.
+    pub role: String,
 }
 
 impl ArticleAccess {
     pub fn can_edit(&self) -> bool {
-        self.is_owner || self.is_member
+        self.role == "owner" || self.role == "editor"
+    }
+
+    pub fn can_comment(&self) -> bool {
+        self.can_edit() || self.role == "comment"
+    }
+
+    pub fn public_dto(&self) -> crate::models::PublicArticleDto {
+        self.article
+            .public_dto_with_role(self.is_owner, self.is_member, &self.role)
     }
 }
 
@@ -412,7 +630,9 @@ impl AppState {
     }
 
     /// Verifies view access. Owner bypasses the PIN; private articles need a
-    /// valid access cookie bound to this identity and the current PIN version.
+    /// valid access cookie bound to this identity/current PIN version, or a
+    /// valid read/comment share cookie. Share links also work for private and
+    /// locked articles.
     pub fn check_view_access(
         &self,
         article: &Article,
@@ -421,6 +641,7 @@ impl AppState {
     ) -> ApiResult<bool> {
         let is_owner = is_owner_request(article, headers);
         if is_owner
+            || share_role_for_request(article, headers).is_some()
             || !article.is_private()
             || access_cookie_valid(self, article, identity, headers)
         {
@@ -434,8 +655,27 @@ impl AppState {
         .with_extra("requiresPassword", serde_json::json!(true)))
     }
 
+    pub async fn ensure_not_banned(&self, article: &Article, identity: &Identity) -> ApiResult<()> {
+        let article_id = article.id.clone();
+        let identity_id = identity.id.clone();
+        let banned = self
+            .db
+            .call(move |conn| {
+                repo::is_banned(conn, &article_id, &identity_id).map_err(ApiError::from)
+            })
+            .await?;
+        if banned {
+            return Err(ApiError::forbidden(
+                "banned",
+                "you have been removed from this article",
+            ));
+        }
+        Ok(())
+    }
+
     /// Read access without changing membership. Auto-joins public (and
-    /// unlocked private) visitors as members, matching `GET /api/articles/:slug`.
+    /// unlocked private) visitors as members unless they are using a share
+    /// link, and records `last_opened_at`.
     pub async fn view_context(
         &self,
         slug: &str,
@@ -444,30 +684,68 @@ impl AppState {
     ) -> ApiResult<ArticleAccess> {
         let article = self.fetch_article(slug).await?;
         let is_owner = self.check_view_access(&article, identity, headers)?;
+        self.ensure_not_banned(&article, identity).await?;
+        let share_role = if is_owner {
+            None
+        } else {
+            share_role_for_request(&article, headers)
+        };
         let article_id = article.id.clone();
         let user_id = identity.id.clone();
         let locked = article.locked;
-        let is_member = self
+        let now = repo::now_secs();
+        let (is_member, role) = self
             .db
             .call(move |conn| {
-                if !locked {
-                    repo::add_member(conn, &article_id, &user_id, repo::now_secs())?;
-                    Ok(true)
+                let member = if is_owner {
+                    repo::add_member(conn, &article_id, &user_id, now)?;
+                    repo::touch_member_opened(conn, &article_id, &user_id, now)?;
+                    (true, "editor")
+                } else if let Some(share_role) = share_role {
+                    let member = repo::is_member(conn, &article_id, &user_id)?;
+                    if member {
+                        repo::touch_member_opened(conn, &article_id, &user_id, now)?;
+                    }
+                    if member {
+                        (true, "editor")
+                    } else if share_role == "comment" {
+                        (false, "comment")
+                    } else {
+                        (false, "viewer")
+                    }
+                } else if !locked {
+                    repo::add_member(conn, &article_id, &user_id, now)?;
+                    repo::touch_member_opened(conn, &article_id, &user_id, now)?;
+                    (true, "editor")
                 } else {
-                    repo::is_member(conn, &article_id, &user_id).map_err(ApiError::from)
-                }
+                    let member = repo::is_member(conn, &article_id, &user_id)?;
+                    if member {
+                        repo::touch_member_opened(conn, &article_id, &user_id, now)?;
+                        (true, "editor")
+                    } else {
+                        (false, "viewer")
+                    }
+                };
+                Ok(member)
             })
             .await?;
+        let role = if is_owner {
+            "owner".to_string()
+        } else {
+            role.to_string()
+        };
         Ok(ArticleAccess {
             article,
             is_owner,
             is_member,
+            role,
         })
     }
 
     /// Authorizes an edit (publishing an entry, uploading or drafting). While
-    /// unlocked every viewer joins as a member; while locked only existing
-    /// members and the owner may edit.
+    /// unlocked every viewer joins as a member, except share-link holders who
+    /// keep their read/comment role. While locked only existing members and the
+    /// owner may edit.
     pub async fn authorize_edit(
         &self,
         slug: &str,
@@ -476,36 +754,56 @@ impl AppState {
     ) -> ApiResult<ArticleAccess> {
         let article = self.fetch_article(slug).await?;
         let is_owner = self.check_view_access(&article, identity, headers)?;
+        self.ensure_not_banned(&article, identity).await?;
         if is_owner {
+            let article_id = article.id.clone();
+            let user_id = identity.id.clone();
+            let now = repo::now_secs();
+            self.db
+                .call(move |conn| {
+                    repo::add_member(conn, &article_id, &user_id, now)?;
+                    repo::touch_member_opened(conn, &article_id, &user_id, now)?;
+                    Ok(())
+                })
+                .await?;
             return Ok(ArticleAccess {
                 article,
                 is_owner: true,
-                is_member: false,
+                is_member: true,
+                role: "owner".to_string(),
             });
         }
         let article_id = article.id.clone();
         let user_id = identity.id.clone();
         let locked = article.locked;
+        let has_share = share_role_for_request(&article, headers).is_some();
+        let now = repo::now_secs();
         let is_member = self
             .db
             .call(move |conn| {
-                if !locked {
-                    repo::add_member(conn, &article_id, &user_id, repo::now_secs())?;
+                let member = repo::is_member(conn, &article_id, &user_id)?;
+                if member {
+                    repo::touch_member_opened(conn, &article_id, &user_id, now)?;
                     return Ok(true);
                 }
-                repo::is_member(conn, &article_id, &user_id).map_err(ApiError::from)
+                if locked || has_share {
+                    return Ok(false);
+                }
+                repo::add_member(conn, &article_id, &user_id, now)?;
+                Ok(true)
             })
             .await?;
         if !is_member {
             return Err(ApiError::forbidden(
                 "read_only",
-                "this article is locked and only members can edit",
+                "this article is locked or shared read-only; you cannot edit",
             ));
         }
         Ok(ArticleAccess {
             article,
             is_owner,
             is_member,
+            role: "editor".to_string(),
         })
     }
 }

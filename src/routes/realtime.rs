@@ -64,7 +64,7 @@ async fn prepare_subscription(
     // view_context auto-joins unlocked public/private rooms as a member and
     // checks PIN access for private rooms.
     let access = state.view_context(slug, user, headers).await?;
-    let can_edit = access.is_owner || access.is_member;
+    let can_edit = access.can_edit();
     let room = state.ensure_room(&access.article).await?;
     Ok(Subscription {
         is_owner: access.is_owner,
@@ -239,14 +239,16 @@ async fn handle_ws_socket(
                                     continue;
                                 }
                                 let article_id = room.article_id.clone();
+                                let markdown_for_db = markdown.clone();
+                                let text_for_db = text.clone();
                                 let saved = state
                                     .db
                                     .call(move |conn| {
                                         repo::save_document_snapshot(
                                             conn,
                                             &article_id,
-                                            &markdown,
-                                            &text,
+                                            &markdown_for_db,
+                                            &text_for_db,
                                             repo::now_secs(),
                                         )
                                         .map_err(ApiError::from)
@@ -255,6 +257,15 @@ async fn handle_ws_socket(
                                 if let Err(err) = saved {
                                     tracing::error!(error = %err, "failed to save document snapshot");
                                     room.send_to(sub_id, error_event("snapshot_failed", "failed to save document snapshot"));
+                                } else {
+                                    crate::routes::history::maybe_auto_snapshot(
+                                        &state, &room, &markdown, &text,
+                                    )
+                                    .await;
+                                    room.broadcast(ServerEvent::ContentSnapshot {
+                                        markdown,
+                                        updated_at: repo::now_secs(),
+                                    });
                                 }
                             }
                         }

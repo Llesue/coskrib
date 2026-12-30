@@ -1,4 +1,5 @@
 import { isAttachmentSrc } from "./schema.js";
+import { t } from "../i18n-core.js";
 
 /**
  * Serializes a ProseMirror document into the Telegram-flavoured Markdown
@@ -101,7 +102,7 @@ function inlineToMarkdown(content) {
       out += "\n";
     } else if (run.type === "image") {
       if (isAttachmentSrc(run.attrs.src)) {
-        out += `![${escapeAlt(run.attrs.alt || "图片")}](${run.attrs.src})`;
+        out += `![${escapeAlt(run.attrs.alt || t("图片"))}](${run.attrs.src})`;
       }
     } else {
       out += renderRun(run.text, run.marks);
@@ -138,6 +139,8 @@ function blockToMarkdown(node) {
     }
     case "blockquote":
       return blockquoteToMarkdown(node);
+    case "horizontal_rule":
+      return "----";
     case "code_block": {
       const code = node.textContent;
       const fence = "`".repeat(Math.max(3, longestBacktickRun(code) + 1));
@@ -162,7 +165,7 @@ export function serializeText(doc) {
   return doc
     .textBetween(0, doc.content.size, "\n\n", (leaf) => {
       if (leaf.type.name === "hard_break") return "\n";
-      if (leaf.type.name === "image") return `[图片：${leaf.attrs.alt || "图片"}]`;
+      if (leaf.type.name === "image") return t("[图片：{alt}]", { alt: leaf.attrs.alt || t("图片") });
       return "";
     })
     .replace(/\n+$/, "");

@@ -4,7 +4,15 @@ use rand::RngCore;
 use rusqlite::Connection;
 use std::sync::{Arc, Mutex};
 
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/0001_init.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../migrations/0001_init.sql")),
+    (2, include_str!("../migrations/0002_media_derivatives.sql")),
+    (3, include_str!("../migrations/0003_features.sql")),
+    (
+        4,
+        include_str!("../migrations/0004_english_site_defaults.sql"),
+    ),
+];
 
 #[derive(Clone)]
 pub struct Db {

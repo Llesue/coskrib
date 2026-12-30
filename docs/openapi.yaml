@@ -1,0 +1,448 @@
+openapi: 3.0.3
+info:
+  title: Coskrib API
+  version: 0.0.1
+  description: |
+    Coskrib（Writer）实时共享文档 API。所有路径同时支持 `/api/v1/...` 稳定别名；
+    `/api/...` 保留兼容。除公开读取接口外，大多数接口需要 HttpOnly 身份 Cookie
+    (`wr_id`) 或 `Authorization: Bearer <device-token>`。
+servers:
+  - url: http://192.0.2.1:3000
+paths:
+  /api/v1/health:
+    get:
+      summary: Health check
+      responses:
+        "200": { description: "status and version" }
+  /api/v1/site:
+    get:
+      summary: Public site branding and language settings
+      responses:
+        "200": { description: "site configuration" }
+  /api/v1/openapi.yaml:
+    get:
+      summary: This OpenAPI document
+      responses:
+        "200": { description: "YAML document" }
+  /api/v1/identity:
+    post:
+      summary: Initialize or refresh anonymous identity
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fingerprint]
+              properties:
+                fingerprint: { type: string }
+      responses:
+        "200": { description: "identity with anonName/anonNumber Set-Cookie wr_id" }
+  /api/v1/me/profile:
+    get:
+      summary: Current identity profile
+      responses:
+        "200": { description: "profile" }
+    patch:
+      summary: Update optional nickname / avatar
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                nickname: { type: string, nullable: true }
+      responses:
+        "200": { description: "updated profile" }
+  /api/v1/me/avatar:
+    post:
+      summary: Upload avatar image (multipart field 'file')
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        "201": { description: "avatar metadata" }
+  /api/v1/me/articles:
+    get:
+      summary: Articles created or joined by current identity
+      responses:
+        "200": { description: "article history with favorite/pinned/unread" }
+  /api/v1/me/articles/{slug}:
+    patch:
+      summary: Toggle favorite/pinned
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                favorite: { type: boolean }
+                pinned: { type: boolean }
+      responses:
+        "200": { description: "updated entry" }
+  /api/v1/me/activity:
+    get:
+      summary: Activity summary for home screen
+      responses:
+        "200": { description: "recent activity" }
+  /api/v1/me/trash:
+    get:
+      summary: Owner soft-deleted articles in trash
+      responses:
+        "200": { description: "trash list" }
+  /api/v1/articles:
+    post:
+      summary: Create a new article
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                slug: { type: string }
+                visibility: { type: string, enum: [public, private] }
+                pin: { type: string, description: "4-digit PIN or 6-10 alphanumeric password" }
+      responses:
+        "201": { description: "created article + ownerToken + Set-Cookie wr_o_<id>" }
+  /api/v1/articles/{slug}:
+    get:
+      summary: Load article state and document snapshot
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "article, me, document" }
+        "401": { description: "password_required for private articles" }
+        "404": { description: "not_found" }
+    patch:
+      summary: Owner updates visibility, PIN/password, lock or indexable
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "updated article" }
+    delete:
+      summary: Owner soft-deletes article to trash
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "deleted" }
+  /api/v1/articles/{slug}/restore:
+    post:
+      summary: Owner restores article from trash
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "restored" }
+  /api/v1/articles/{slug}/unlock:
+    post:
+      summary: Verify PIN/password and set private access cookie
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pin]
+              properties:
+                pin: { type: string }
+      responses:
+        "200": { description: "ok" }
+        "401": { description: "invalid_pin" }
+        "429": { description: "too_many_attempts" }
+  /api/v1/articles/{slug}/attachments:
+    post:
+      summary: Upload image (multipart field 'file')
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "201": { description: "attachment metadata with original/thumb/preview variants" }
+  /api/v1/articles/{slug}/attachments/{attachment_id}:
+    get:
+      summary: Serve image variant (default original, ?variant=thumb|preview, ?download=1)
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+        - { name: attachment_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "image bytes" }
+        "403": { description: "hotlink_blocked" }
+  /api/v1/articles/{slug}/export:
+    get:
+      summary: Export document (format=md|txt|html|pdf|zip)
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+        - { name: format, in: query, schema: { type: string, enum: [md, txt, html, pdf, zip] } }
+      responses:
+        "200": { description: "export file or archive" }
+  /api/v1/articles/{slug}/logs:
+    get:
+      summary: Owner-scoped recent audit/security logs and PIN upgrade hint
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "logs, failuresRecent, upgradeSuggested" }
+  /api/v1/articles/{slug}/members:
+    get:
+      summary: Owner lists members
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "members" }
+  /api/v1/articles/{slug}/members/{identity_id}:
+    delete:
+      summary: Owner removes a member (bans identity and disconnects realtime)
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+        - { name: identity_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: "removed" }
+  /api/v1/articles/{slug}/request-edit:
+    post:
+      summary: Read-only visitor requests edit permission
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "request submitted" }
+  /api/v1/articles/{slug}/requests:
+    get:
+      summary: Owner lists edit requests
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "requests" }
+  /api/v1/articles/{slug}/recovery:
+    get:
+      summary: Owner recovery status
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "status" }
+    post:
+      summary: Owner generates recovery code (returned once)
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "code" }
+  /api/v1/articles/{slug}/recover:
+    post:
+      summary: Recover Owner access with recovery code
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string }
+      responses:
+        "200": { description: "owner cookie set" }
+  /api/v1/articles/{slug}/pair:
+    post:
+      summary: Owner creates one-time pairing URL/code for another device
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "pairing url, code, expiresAt" }
+  /api/v1/pair:
+    post:
+      summary: Exchange one-time pairing token for Owner cookie
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+      responses:
+        "200": { description: "owner device cookie set" }
+  /api/v1/articles/{slug}/devices:
+    get:
+      summary: Owner lists owner devices
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "devices" }
+  /api/v1/articles/{slug}/shares:
+    get:
+      summary: Owner lists share links
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "share links" }
+    post:
+      summary: Owner creates read/comment share link
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                role: { type: string, enum: [read, comment] }
+                label: { type: string }
+      responses:
+        "201": { description: "share url/token" }
+  /api/v1/articles/{slug}/comments:
+    get:
+      summary: List comments
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "comments" }
+    post:
+      summary: Create comment (viewer/commenter/editor/owner)
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                body: { type: string }
+                quote: { type: string }
+      responses:
+        "201": { description: "comment" }
+  /api/v1/articles/{slug}/history:
+    get:
+      summary: List document snapshots
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "snapshots with timeline" }
+    post:
+      summary: Owner creates manual snapshot
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "201": { description: "snapshot" }
+  /api/v1/articles/{slug}/history/{snapshot_id}/diff:
+    get:
+      summary: Diff snapshot against current document or another snapshot
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+        - { name: snapshot_id, in: path, required: true, schema: { type: string } }
+        - { name: against, in: query, schema: { type: string } }
+      responses:
+        "200": { description: "line diff" }
+  /api/v1/articles/{slug}/history/{snapshot_id}/restore:
+    post:
+      summary: Owner restores snapshot (replaces document and reloads clients)
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+        - { name: snapshot_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "restored" }
+  /api/v1/articles/{slug}/stats:
+    get:
+      summary: Owner reads anonymous visit statistics
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "views, unique, today" }
+  /api/v1/articles/{slug}/og.svg:
+    get:
+      summary: Dynamic Open Graph cover image (SVG)
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "SVG cover" }
+  /api/v1/admin/login:
+    post:
+      summary: Admin login using ADMIN_TOKEN
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+      responses:
+        "200": { description: "admin session cookie set" }
+  /api/v1/admin/overview:
+    get:
+      summary: Admin overview stats
+      responses:
+        "200": { description: "stats" }
+  /api/v1/admin/articles:
+    get:
+      summary: Admin searchable article list
+      parameters:
+        - { name: query, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { type: string, enum: [active, trashed, all] } }
+        - { name: limit, in: query, schema: { type: integer } }
+        - { name: offset, in: query, schema: { type: integer } }
+      responses:
+        "200": { description: "articles with total, limit and offset" }
+  /api/v1/admin/articles/{slug}:
+    delete:
+      summary: Admin soft-deletes an article into trash
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: "moved to trash" }
+  /api/v1/admin/identities:
+    get:
+      summary: Admin searchable identity directory
+      parameters:
+        - { name: query, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer } }
+        - { name: offset, in: query, schema: { type: integer } }
+      responses:
+        "200": { description: "identities with usage counts" }
+  /api/v1/admin/logs:
+    get:
+      summary: Admin full audit logs
+      parameters:
+        - { name: event, in: query, schema: { type: string } }
+        - { name: severity, in: query, schema: { type: string } }
+        - { name: query, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer } }
+        - { name: offset, in: query, schema: { type: integer } }
+      responses:
+        "200": { description: "logs with total, limit, offset and event list" }
+  /api/v1/admin/settings:
+    get:
+      summary: Admin site settings
+      responses:
+        "200": { description: "settings map" }
+    patch:
+      summary: Admin updates site settings
+      responses:
+        "200": { description: "updated settings" }
+  /api/v1/admin/trash:
+    get:
+      summary: Admin trash list
+      responses:
+        "200": { description: "trash" }
+  /api/v1/admin/trash/{slug}/restore:
+    post:
+      summary: Admin restores a trashed article
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "restored article" }
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: wr_id
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Per-identity device token created via /api/v1/me/device-tokens
+security:
+  - cookieAuth: []
+  - bearerAuth: []

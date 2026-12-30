@@ -75,12 +75,19 @@ impl Config {
         self.data_dir.join("uploads")
     }
 
+    /// Generated thumbnails and lightbox previews live outside uploads/ so
+    /// originals stay clean and cache-like derivatives can be managed together.
+    pub fn cache_dir(&self) -> PathBuf {
+        self.data_dir.join(".cache")
+    }
+
     pub fn public_base_url(&self) -> Option<&str> {
         self.public_base_url.as_deref()
     }
 
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(self.uploads_dir())
+        std::fs::create_dir_all(self.uploads_dir())?;
+        std::fs::create_dir_all(self.cache_dir())
     }
 }
 

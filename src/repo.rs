@@ -28,12 +28,16 @@ fn map_identity(row: &Row<'_>) -> rusqlite::Result<Identity> {
     Ok(Identity {
         id: row.get(0)?,
         anon_number: row.get(1)?,
+        nickname: row.get(2)?,
+        avatar_key: row.get(3)?,
     })
 }
 
+const IDENTITY_COLUMNS: &str = "id, anon_number, nickname, avatar_key";
+
 pub fn load_identity(conn: &Connection, id: &str) -> rusqlite::Result<Option<Identity>> {
     conn.query_row(
-        "SELECT id, anon_number FROM identities WHERE id = ?1",
+        &format!("SELECT {IDENTITY_COLUMNS} FROM identities WHERE id = ?1"),
         [id],
         map_identity,
     )
@@ -45,7 +49,7 @@ pub fn load_identity_by_fingerprint(
     fingerprint: &str,
 ) -> rusqlite::Result<Option<Identity>> {
     conn.query_row(
-        "SELECT id, anon_number FROM identities WHERE fingerprint = ?1",
+        &format!("SELECT {IDENTITY_COLUMNS} FROM identities WHERE fingerprint = ?1"),
         [fingerprint],
         map_identity,
     )
@@ -62,36 +66,91 @@ fn map_article(row: &Row<'_>) -> rusqlite::Result<Article> {
         pin_version: row.get(5)?,
         locked: row.get::<_, i64>(6)? != 0,
         indexable: row.get::<_, i64>(7)? != 0,
+        deleted_at: row.get(10)?,
+        owner_identity_id: row.get(11)?,
+        pin_upgraded: row.get::<_, i64>(12)? != 0,
         created_at: row.get(8)?,
         updated_at: row.get(9)?,
+        owner_tokens: Vec::new(),
+        share_tokens: Vec::new(),
     })
 }
 
-const ARTICLE_COLUMNS: &str =
-    "id, slug, owner_hash, visibility, pin_hash, pin_version, locked, indexable, created_at, updated_at";
+const ARTICLE_COLUMNS: &str = "id, slug, owner_hash, visibility, pin_hash, pin_version, locked, indexable, created_at, updated_at, deleted_at, owner_identity_id, pin_upgraded";
+
+fn load_article_tokens(conn: &Connection, article: &mut Article) -> rusqlite::Result<()> {
+    let mut owner_stmt = conn.prepare(
+        "SELECT token_hash FROM article_owners WHERE article_id = ?1 AND revoked_at IS NULL",
+    )?;
+    let owner_tokens = owner_stmt
+        .query_map([&article.id], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut share_stmt = conn.prepare(
+        "SELECT token_hash, role FROM share_links WHERE article_id = ?1 AND revoked_at IS NULL",
+    )?;
+    let share_tokens = share_stmt
+        .query_map([&article.id], |row| {
+            Ok(ShareToken {
+                hash: row.get(0)?,
+                role: row.get(1)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    article.owner_tokens = owner_tokens;
+    article.share_tokens = share_tokens;
+    Ok(())
+}
+
+fn query_article(conn: &Connection, sql: &str, param: &str) -> rusqlite::Result<Option<Article>> {
+    let mut article: Option<Article> = conn.query_row(sql, [param], map_article).optional()?;
+    if let Some(article) = article.as_mut() {
+        load_article_tokens(conn, article)?;
+    }
+    Ok(article)
+}
 
 pub fn find_article_by_slug(conn: &Connection, slug: &str) -> rusqlite::Result<Option<Article>> {
-    conn.query_row(
-        &format!("SELECT {ARTICLE_COLUMNS} FROM articles WHERE slug = ?1"),
-        [slug],
-        map_article,
+    query_article(
+        conn,
+        &format!("SELECT {ARTICLE_COLUMNS} FROM articles WHERE slug = ?1 AND deleted_at IS NULL"),
+        slug,
     )
-    .optional()
 }
 
 pub fn find_article_by_id(conn: &Connection, id: &str) -> rusqlite::Result<Option<Article>> {
-    conn.query_row(
-        &format!("SELECT {ARTICLE_COLUMNS} FROM articles WHERE id = ?1"),
-        [id],
-        map_article,
+    query_article(
+        conn,
+        &format!("SELECT {ARTICLE_COLUMNS} FROM articles WHERE id = ?1 AND deleted_at IS NULL"),
+        id,
     )
-    .optional()
+}
+
+pub fn find_article_by_slug_including_deleted(
+    conn: &Connection,
+    slug: &str,
+) -> rusqlite::Result<Option<Article>> {
+    query_article(
+        conn,
+        &format!("SELECT {ARTICLE_COLUMNS} FROM articles WHERE slug = ?1"),
+        slug,
+    )
+}
+
+pub fn find_article_by_id_including_deleted(
+    conn: &Connection,
+    id: &str,
+) -> rusqlite::Result<Option<Article>> {
+    query_article(
+        conn,
+        &format!("SELECT {ARTICLE_COLUMNS} FROM articles WHERE id = ?1"),
+        id,
+    )
 }
 
 pub fn list_indexable_articles(conn: &Connection) -> rusqlite::Result<Vec<(String, i64, i64)>> {
     let mut stmt = conn.prepare(
         "SELECT slug, updated_at, created_at FROM articles
-         WHERE visibility = 'public' AND indexable = 1
+         WHERE visibility = 'public' AND indexable = 1 AND deleted_at IS NULL
          ORDER BY updated_at DESC, created_at DESC",
     )?;
     let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
@@ -116,11 +175,37 @@ pub fn add_member(
     now: i64,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT OR IGNORE INTO article_members (article_id, identity_id, joined_at)
-         VALUES (?1, ?2, ?3)",
+        "INSERT OR IGNORE INTO article_members (article_id, identity_id, joined_at, last_opened_at)
+         VALUES (?1, ?2, ?3, ?3)",
         params![article_id, identity_id, now],
     )?;
     Ok(())
+}
+
+pub fn touch_member_opened(
+    conn: &Connection,
+    article_id: &str,
+    identity_id: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO article_members (article_id, identity_id, joined_at, last_opened_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(article_id, identity_id) DO UPDATE SET last_opened_at = excluded.last_opened_at",
+        params![article_id, identity_id, now],
+    )?;
+    Ok(())
+}
+
+pub fn is_banned(conn: &Connection, article_id: &str, identity_id: &str) -> rusqlite::Result<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM article_bans WHERE article_id = ?1 AND identity_id = ?2",
+            params![article_id, identity_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
 }
 
 // ---------------------------------------------------------------------------
@@ -221,6 +306,8 @@ pub struct StoredAttachment {
     pub article_id: String,
     pub uploader_id: String,
     pub storage_key: String,
+    pub thumb_key: Option<String>,
+    pub preview_key: Option<String>,
     pub created_at: i64,
 }
 
@@ -231,7 +318,7 @@ pub fn find_attachment(
     slug: &str,
 ) -> rusqlite::Result<Option<StoredAttachment>> {
     conn.query_row(
-        "SELECT id, filename, mime, width, height, size_bytes, article_id, uploader_id, storage_key, created_at
+        "SELECT id, filename, mime, width, height, size_bytes, article_id, uploader_id, storage_key, created_at, thumb_key, preview_key
          FROM attachments WHERE id = ?1 AND article_id = ?2",
         params![attachment_id, article_id],
         |row| {
@@ -250,6 +337,8 @@ pub fn find_attachment(
                 uploader_id: row.get(7)?,
                 storage_key: row.get(8)?,
                 created_at: row.get(9)?,
+                thumb_key: row.get(10)?,
+                preview_key: row.get(11)?,
             })
         },
     )

@@ -5,6 +5,7 @@ import {
   removeAwarenessStates,
 } from "y-protocols/awareness";
 import { REMOTE_ORIGIN } from "./syncOrigin.js";
+import { t } from "./i18n-core.js";
 
 function bytesToBase64(bytes) {
   let binary = "";
@@ -347,7 +348,7 @@ export class CollabProvider {
           Y.applyUpdate(this.ydoc, base64ToBytes(message.update), REMOTE_ORIGIN);
         } catch (error) {
           console.warn("Failed to apply sync state", error);
-          this.handlers.onError?.({ code: "sync_failed", message: "无法应用服务器文档状态" });
+          this.handlers.onError?.({ code: "sync_failed", message: t("无法应用服务器文档状态") });
           return;
         }
         if (source === "ws") {
@@ -360,7 +361,13 @@ export class CollabProvider {
           this.send({ type: "update", update: bytesToBase64(fullState) });
           if (this.canEdit) {
             this.awareness.setLocalState({
-              user: { name: this.user.anonName, color: this.user.color },
+              user: {
+                name: this.user.name || this.user.anonName,
+                anonName: this.user.anonName || this.user.name,
+                anonNumber: this.user.anonNumber,
+                color: this.user.color,
+                avatarUrl: this.user.avatarUrl || "",
+              },
               typing: false,
               idle: true,
             });
@@ -409,6 +416,9 @@ export class CollabProvider {
       case "article_updated":
         this.handlers.onArticleUpdated?.(message.article);
         break;
+      case "comments_updated":
+        this.handlers.onCommentsUpdated?.(message);
+        break;
       case "access_revoked":
         // Stop reconnecting immediately so a stale cookie cannot trigger a
         // failing SSE handshake before the UI has switched to the PIN gate.
@@ -422,6 +432,18 @@ export class CollabProvider {
         break;
       case "article_deleted":
         this.handlers.onArticleDeleted?.();
+        break;
+      case "identity_banned":
+        this.authRevoked = true;
+        this.synced = false;
+        this.clearTimer("reconnect");
+        this.clearTimer("sseReopen");
+        this.clearTimer("fallback");
+        this.closeSse();
+        this.handlers.onIdentityBanned?.();
+        break;
+      case "doc_replaced":
+        this.handlers.onDocReplaced?.(message);
         break;
       case "error":
         this.handlers.onError?.(message);

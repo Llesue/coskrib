@@ -1,6 +1,7 @@
 <script>
   import { CircleAlert, CircleCheck, Info, X } from "lucide-svelte";
   import { dismissToast, toasts } from "../lib/toast.svelte.js";
+  import { t } from "../lib/i18n.svelte.js";
 </script>
 
 <div class="toast-viewport" aria-live="polite" aria-atomic="false">
@@ -16,7 +17,7 @@
         {/if}
       </span>
       <span class="toast-message">{item.message}</span>
-      <button class="toast-close" type="button" aria-label="关闭提示" onclick={() => dismissToast(item.id)}>
+      <button class="toast-close" type="button" aria-label={t("关闭提示")} onclick={() => dismissToast(item.id)}>
         <X size={15} />
       </button>
     </div>

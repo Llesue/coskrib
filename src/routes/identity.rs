@@ -116,13 +116,23 @@ pub async fn identify(
                 params![id, fingerprint, anon_number, now],
             )?;
             tx.commit()?;
-            Ok((Identity { id, anon_number }, true))
+            Ok((
+                Identity {
+                    id,
+                    anon_number,
+                    nickname: None,
+                    avatar_key: None,
+                },
+                true,
+            ))
         })
         .await?;
 
     let mut response = Json(json!({
         "anonName": identity.anon_name(),
         "anonNumber": identity.anon_number,
+        "nickname": identity.nickname,
+        "avatarUrl": identity.avatar_url(),
     }))
     .into_response();
     if should_set_cookie {

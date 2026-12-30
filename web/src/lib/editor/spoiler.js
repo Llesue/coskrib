@@ -5,6 +5,9 @@ import { schema } from "./schema.js";
 export const spoilerPluginKey = new PluginKey("spoiler-reveal");
 
 const REVEAL_CLASS = "md-spoiler-revealed";
+const REVEAL_ATTR = "data-spoiler-reveal";
+
+let nextRevealId = 1;
 
 /**
  * Finds the contiguous range of text carrying the spoiler mark around a
@@ -38,7 +41,8 @@ export function findSpoilerRangeAt(state, rawPos) {
 /**
  * Reveals clicked spoilers via ProseMirror inline decorations. Decorations are
  * mapped through transactions, so the revealed state survives the DOM
- * re-renders caused by the click's own selection change.
+ * re-renders caused by the click's own selection change. Each reveal gets an
+ * id so a mouse-leave timer can cover exactly that spoiler again later.
  */
 export function spoilerPlugin() {
   return new Plugin({
@@ -49,15 +53,20 @@ export function spoilerPlugin() {
       },
       apply(tr, decorations) {
         const mapped = decorations.map(tr.mapping, tr.doc);
-        const toggle = tr.getMeta(spoilerPluginKey)?.toggle;
-        if (!toggle) return mapped;
-        const existing = mapped
-          .find(toggle.from, toggle.to)
-          .filter((decoration) => decoration.from === toggle.from && decoration.to === toggle.to);
-        if (existing.length > 0) return mapped.remove(existing);
-        return mapped.add(tr.doc, [
-          Decoration.inline(toggle.from, toggle.to, { class: REVEAL_CLASS }),
-        ]);
+        const meta = tr.getMeta(spoilerPluginKey);
+        if (meta?.reveal) {
+          const { from, to, id } = meta.reveal;
+          return mapped.add(tr.doc, [
+            Decoration.inline(from, to, { class: REVEAL_CLASS, [REVEAL_ATTR]: id }),
+          ]);
+        }
+        if (meta?.hide) {
+          const existing = mapped
+            .find()
+            .filter((decoration) => decoration.type.attrs?.[REVEAL_ATTR] === meta.hide);
+          if (existing.length > 0) return mapped.remove(existing);
+        }
+        return mapped;
       },
     },
     props: {
@@ -68,10 +77,31 @@ export function spoilerPlugin() {
   });
 }
 
-export function toggleSpoilerAt(view, pos) {
-  if (!view) return false;
+export function revealSpoilerAt(view, pos) {
+  if (!view) return null;
   const range = findSpoilerRangeAt(view.state, pos);
-  if (!range) return false;
-  view.dispatch(view.state.tr.setMeta(spoilerPluginKey, { toggle: range }));
+  if (!range) return null;
+  const id = `r${nextRevealId++}`;
+  view.dispatch(view.state.tr.setMeta(spoilerPluginKey, { reveal: { ...range, id } }));
+  return id;
+}
+
+export function hideSpoilerReveal(view, id) {
+  if (!view || !id) return false;
+  const state = view.state;
+  const pluginState = spoilerPluginKey.getState(state);
+  const exists = pluginState
+    ?.find()
+    .some((decoration) => decoration.type.attrs?.[REVEAL_ATTR] === id);
+  if (!exists) return false;
+  view.dispatch(state.tr.setMeta(spoilerPluginKey, { hide: id }));
   return true;
+}
+
+export function spoilerRevealIdInDom(target) {
+  if (!(target instanceof Element)) return null;
+  const own = target.closest(`[${REVEAL_ATTR}]`);
+  if (own) return own.getAttribute(REVEAL_ATTR);
+  const nested = target.querySelector(`[${REVEAL_ATTR}]`);
+  return nested?.getAttribute(REVEAL_ATTR) || null;
 }

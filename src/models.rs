@@ -12,12 +12,43 @@ pub fn anon_name(anon_number: i64) -> String {
 pub struct Identity {
     pub id: String,
     pub anon_number: i64,
+    pub nickname: Option<String>,
+    pub avatar_key: Option<String>,
 }
 
 impl Identity {
     pub fn anon_name(&self) -> String {
         anon_name(self.anon_number)
     }
+
+    pub fn display_name(&self) -> String {
+        match self
+            .nickname
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(nickname) => nickname.to_string(),
+            None => self.anon_name(),
+        }
+    }
+
+    pub fn avatar_url(&self) -> Option<String> {
+        self.avatar_key
+            .as_ref()
+            .map(|_| format!("/api/avatars/{}", self.id))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OwnerToken {
+    pub hash: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShareToken {
+    pub hash: String,
+    pub role: String,
 }
 
 #[derive(Clone, Debug)]
@@ -30,8 +61,15 @@ pub struct Article {
     pub pin_version: i64,
     pub locked: bool,
     pub indexable: bool,
+    pub deleted_at: Option<i64>,
+    pub owner_identity_id: Option<String>,
+    pub pin_upgraded: bool,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Active paired/recovered owner device token hashes from `article_owners`.
+    pub owner_tokens: Vec<String>,
+    /// Active share-link token hashes with their roles.
+    pub share_tokens: Vec<ShareToken>,
 }
 
 impl Article {
@@ -65,7 +103,10 @@ pub struct PublicArticleDto {
     pub indexable: bool,
     pub is_owner: bool,
     pub is_member: bool,
+    /// One of `owner`, `editor`, `comment`, `viewer`.
+    pub role: String,
     pub can_edit: bool,
+    pub can_comment: bool,
     pub ownerless: bool,
     pub created_at: i64,
     pub updated_at: i64,
@@ -73,6 +114,23 @@ pub struct PublicArticleDto {
 
 impl Article {
     pub fn public_dto(&self, is_owner: bool, is_member: bool) -> PublicArticleDto {
+        let role = if is_owner {
+            "owner"
+        } else if is_member {
+            "editor"
+        } else {
+            "viewer"
+        };
+        self.public_dto_with_role(is_owner, is_member, role)
+    }
+
+    pub fn public_dto_with_role(
+        &self,
+        is_owner: bool,
+        is_member: bool,
+        role: &str,
+    ) -> PublicArticleDto {
+        let can_edit = role == "owner" || role == "editor";
         PublicArticleDto {
             slug: self.slug.clone(),
             visibility: self.visibility.clone(),
@@ -80,7 +138,9 @@ impl Article {
             indexable: self.is_indexable(),
             is_owner,
             is_member,
-            can_edit: is_owner || is_member,
+            role: role.to_string(),
+            can_edit,
+            can_comment: can_edit || role == "comment",
             ownerless: self.owner_hash.is_none(),
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -93,6 +153,8 @@ impl Article {
 pub struct MeDto {
     pub anon_name: String,
     pub anon_number: i64,
+    pub nickname: Option<String>,
+    pub avatar_url: Option<String>,
 }
 
 impl From<&Identity> for MeDto {
@@ -100,6 +162,8 @@ impl From<&Identity> for MeDto {
         Self {
             anon_name: identity.anon_name(),
             anon_number: identity.anon_number,
+            nickname: identity.nickname.clone(),
+            avatar_url: identity.avatar_url(),
         }
     }
 }

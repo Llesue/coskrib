@@ -121,6 +121,11 @@ describe("serializeMarkdown", () => {
     );
   });
 
+  test("serializes horizontal rules", () => {
+    const d = docWith(p(text("above")), schema.nodes.horizontal_rule.create(), p(text("below")));
+    expect(serializeMarkdown(d)).toBe("above\n\n----\n\nbelow");
+  });
+
   test("empty document serializes to an empty string", () => {
     expect(serializeMarkdown(docWith(p()))).toBe("");
   });

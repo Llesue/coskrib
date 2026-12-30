@@ -30,6 +30,7 @@ struct TestServer {
     base: String,
     ws_base: String,
     data_dir: PathBuf,
+    state: writer::state::AppState,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
     _dir: TempDir,
@@ -49,7 +50,7 @@ async fn start_server() -> TestServer {
     let config = Config::for_tests(dir.path().to_path_buf());
     let state = build_state(config).await.expect("build state");
     spawn_background_tasks(state.clone());
-    let app = build_app(state);
+    let app = build_app(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -67,6 +68,7 @@ async fn start_server() -> TestServer {
         base: format!("http://{addr}"),
         ws_base: format!("ws://{addr}"),
         data_dir: dir.path().to_path_buf(),
+        state,
         shutdown: Some(shutdown_tx),
         task,
         _dir: dir,
@@ -494,7 +496,7 @@ async fn shell_redirects_and_security_headers() {
     assert_eq!(new_page.headers().get("x-frame-options").unwrap(), "DENY");
     let html = new_page.text().await.unwrap();
     assert!(html.contains("noindex, nofollow"));
-    assert!(html.contains("新建文档 · Writer"));
+    assert!(html.contains("新建文档 · Coskrib"));
 
     let api_missing = client
         .get(format!("{}/api/does-not-exist", server.base))
@@ -1092,6 +1094,29 @@ async fn realtime_crdt_sync_awareness_snapshot_export_seo_revocation_and_delete(
         attachment_url,
         format!("/api/articles/live-doc/attachments/{attachment_id}")
     );
+    let live_article_id: String = rusqlite::Connection::open(server.data_dir.join("writer.db"))
+        .unwrap()
+        .query_row(
+            "SELECT id FROM articles WHERE slug = 'live-doc'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let live_uploads = server.data_dir.join("uploads").join(&live_article_id);
+    let live_cache = server.data_dir.join(".cache").join(&live_article_id);
+    assert!(live_uploads.exists());
+    assert!(live_cache
+        .join(format!("{attachment_id}.thumb.webp"))
+        .exists());
+    assert!(live_cache
+        .join(format!("{attachment_id}.preview.webp"))
+        .exists());
+    assert!(!live_uploads
+        .join(format!("{attachment_id}.thumb.webp"))
+        .exists());
+    assert!(!live_uploads
+        .join(format!("{attachment_id}.preview.webp"))
+        .exists());
 
     let markdown = format!(
         "Hello **world** and ||spoiler|| with `code`\n\n> quoted *line*\n\n```rust\nlet x = 1 < 2;\n```\n\n![Sunset Photo]({attachment_url})\n\n[link](https://example.com/a?x=1&y=2) <script>alert(1)</script> ![external](https://evil.example/track.png)"
@@ -1126,18 +1151,44 @@ async fn realtime_crdt_sync_awareness_snapshot_export_seo_revocation_and_delete(
     let exported_txt = response.text().await.unwrap();
     assert!(exported_txt.contains("Hello world and spoiler with code"));
     assert!(exported_txt.contains("[图片：Sunset Photo]"));
-    let (status, body, _) = owner.get("/api/articles/live-doc/export?format=pdf").await;
+    let (status, body, _) = owner.get("/api/articles/live-doc/export?format=exe").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "invalid_format");
+    let pdf = owner
+        .raw_get("/api/articles/live-doc/export?format=pdf")
+        .await;
+    assert_eq!(pdf.status(), StatusCode::OK);
+    let pdf_html = pdf.text().await.unwrap();
+    assert!(pdf_html.contains("Hello <strong>world</strong>"));
+    let html_export = owner
+        .raw_get("/api/articles/live-doc/export?format=html")
+        .await;
+    assert_eq!(html_export.status(), StatusCode::OK);
+    assert!(html_export
+        .text()
+        .await
+        .unwrap()
+        .contains("<!doctype html>"));
+    let zip_resp = owner
+        .raw_get("/api/articles/live-doc/export?format=zip")
+        .await;
+    assert_eq!(zip_resp.status(), StatusCode::OK);
+    assert_eq!(
+        zip_resp.headers().get("content-type").unwrap(),
+        "application/zip"
+    );
+    let zip_bytes = zip_resp.bytes().await.unwrap();
+    assert!(zip_bytes.starts_with(b"PK\x03\x04"));
+    assert!(zip_bytes.windows(11).any(|w| w == b"live-doc.md"));
 
     // Public SEO page: rendered snapshot, head metadata and safe HTML.
     let page = owner.raw_get("/live-doc").await;
     assert_eq!(page.status(), StatusCode::OK);
     assert!(page.headers().get("x-robots-tag").is_none());
     let html = page.text().await.unwrap();
-    assert!(html.contains("<title>/live-doc · Writer</title>"));
+    assert!(html.contains("<title>/live-doc · Coskrib</title>"));
     assert!(html.contains("<link rel=\"canonical\" href=\"http://127.0.0.1:"));
-    assert!(html.contains("property=\"og:title\" content=\"/live-doc · Writer\""));
+    assert!(html.contains("property=\"og:title\" content=\"/live-doc · Coskrib\""));
     assert!(html.contains("name=\"twitter:card\" content=\"summary_large_image\""));
     assert!(html.contains("application/ld+json"));
     assert!(html.contains("Hello <strong>world</strong> and <span class=\"md-spoiler\""));
@@ -1145,7 +1196,7 @@ async fn realtime_crdt_sync_awareness_snapshot_export_seo_revocation_and_delete(
     assert!(html.contains("<blockquote class=\"md-quote\">quoted <em>line</em></blockquote>"));
     assert!(html.contains("<pre class=\"md-pre\" data-lang=\"rust\"><code class=\"language-rust\">let x = 1 &lt; 2;</code></pre>"));
     assert!(html.contains(&format!(
-        "<img class=\"md-img\" src=\"{attachment_url}\" alt=\"Sunset Photo\""
+        "<img class=\"md-img\" src=\"{attachment_url}?variant=thumb\" data-preview=\"{attachment_url}?variant=preview\" alt=\"Sunset Photo\""
     )));
     assert!(html.contains("href=\"https://example.com/a?x=1&amp;y=2\""));
     assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
@@ -1165,7 +1216,24 @@ async fn realtime_crdt_sync_awareness_snapshot_export_seo_revocation_and_delete(
         .unwrap();
     assert_eq!(media.status(), StatusCode::OK);
     assert_eq!(media.headers().get("content-type").unwrap(), "image/png");
-    assert_eq!(media.bytes().await.unwrap().as_ref(), png.as_slice());
+    let media_bytes = media.bytes().await.unwrap();
+    assert!(media_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+    let thumb = anonymous
+        .get(format!("{}{}?variant=thumb", server.base, attachment_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(thumb.status(), StatusCode::OK);
+    assert_eq!(thumb.headers().get("content-type").unwrap(), "image/webp");
+    let thumb_bytes = thumb.bytes().await.unwrap();
+    assert!(thumb_bytes.starts_with(b"RIFF"));
+    let hotlink = anonymous
+        .get(format!("{}{}", server.base, attachment_url))
+        .header("referer", "https://evil.example/post")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hotlink.status(), StatusCode::FORBIDDEN);
 
     // Persistence: the debounced worker writes the merged Yjs state to SQLite.
     let db_path = server.data_dir.join("writer.db");
@@ -1412,11 +1480,13 @@ async fn attachment_validation_permissions_and_references() {
     assert_eq!(status, StatusCode::CREATED, "{uploaded}");
     let attachment_id = uploaded["id"].as_str().unwrap().to_string();
     let attachment_url = uploaded["url"].as_str().unwrap().to_string();
-    assert_eq!(uploaded["filename"], "Holiday Photo [1].png");
+    let filename = uploaded["filename"].as_str().unwrap();
+    assert!(filename.starts_with("image-") && filename.ends_with(".png"));
+    assert!(!filename.contains("Holiday"));
     assert_eq!(uploaded["mime"], "image/png");
     assert_eq!(uploaded["width"], 9);
     assert_eq!(uploaded["height"], 7);
-    assert_eq!(uploaded["sizeBytes"].as_u64().unwrap(), png.len() as u64);
+    assert!(uploaded["sizeBytes"].as_u64().unwrap() > 0);
 
     let media = other.raw_get(&attachment_url).await;
     assert_eq!(media.status(), StatusCode::OK);
@@ -1427,7 +1497,21 @@ async fn attachment_validation_permissions_and_references() {
         .to_str()
         .unwrap()
         .to_string();
-    assert_eq!(media.bytes().await.unwrap().as_ref(), png.as_slice());
+    let media_bytes = media.bytes().await.unwrap();
+    assert!(media_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+    let preview = other
+        .raw_get(&format!("{attachment_url}?variant=preview"))
+        .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    assert_eq!(preview.headers().get("content-type").unwrap(), "image/webp");
+    let hotlink = other
+        .client
+        .get(format!("{}{}", server.base, attachment_url))
+        .header("referer", "https://evil.example/embed")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hotlink.status(), StatusCode::FORBIDDEN);
     let cached = other
         .client
         .get(format!("{}{}", server.base, attachment_url))
@@ -1608,7 +1692,7 @@ async fn seo_private_indexable_404_and_sitemap_rules() {
     assert_eq!(page.status(), StatusCode::OK);
     assert!(page.headers().get("x-robots-tag").is_none());
     let html = page.text().await.unwrap();
-    assert!(html.contains("<title>/seo-doc · Writer</title>"));
+    assert!(html.contains("<title>/seo-doc · Coskrib</title>"));
     assert!(html.contains("name=\"description\" content=\"Bold and secret and &lt;script&gt;"));
     assert!(html.contains("name=\"robots\" content=\"index, follow, max-image-preview:large\""));
     assert!(html.contains("property=\"og:type\" content=\"article\""));
@@ -1697,4 +1781,1082 @@ async fn seo_private_indexable_404_and_sitemap_rules() {
         .await
         .unwrap();
     assert!(sitemap.contains("/main</loc>"));
+}
+
+// ---------------------------------------------------------------------------
+// M3: trash / soft delete / restore / purge
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn trash_soft_delete_restore_and_purge() {
+    let server = start_server().await;
+    let owner = Browser::new(&server, &fp("trash-owner")).await;
+    let other = Browser::new(&server, &fp("trash-other")).await;
+    owner.create_article(json!({ "slug": "trash-me" })).await;
+
+    let (status, uploaded) = owner
+        .upload(
+            "/api/articles/trash-me/attachments",
+            "file",
+            "photo.png",
+            sample_png(8, 8),
+            "image/png",
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let attachment_url = uploaded["url"].as_str().unwrap().to_string();
+
+    let mut ws = owner.connect_ws("/api/articles/trash-me/ws").await;
+    let _ = ws_event_of_type(&mut ws, "sync_state", WAIT).await;
+    ws_send_snapshot(&mut ws, "keep this content", "keep this content").await;
+    for _ in 0..40 {
+        let (_, state, _) = owner.get("/api/articles/trash-me").await;
+        if state["document"]["markdown"] == "keep this content" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let (status, _, _) = owner
+        .delete(
+            "/api/articles/trash-me",
+            Some(json!({ "confirm": "trash-me" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let deleted = ws_event_of_type(&mut ws, "article_deleted", WAIT).await;
+    assert_eq!(deleted["type"], "article_deleted");
+
+    // Deleted article is immediately inaccessible.
+    let (status, body, _) = owner.get("/api/articles/trash-me").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "not_found");
+    let anonymous = Client::new();
+    let page = anonymous
+        .get(format!("{}/trash-me", server.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::NOT_FOUND);
+    let media = owner.raw_get(&attachment_url).await;
+    assert_eq!(media.status(), StatusCode::NOT_FOUND);
+
+    // Trash list only visible to the owner; other users see nothing.
+    let (status, trash, _) = owner.get("/api/me/trash").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(trash["articles"][0]["slug"], "trash-me");
+    assert!(trash["articles"][0]["deletedAt"].as_i64().is_some());
+    let (_, other_trash, _) = other.get("/api/me/trash").await;
+    assert_eq!(other_trash["articles"].as_array().unwrap().len(), 0);
+
+    // Only the owner can restore.
+    let (status, body, _) = other
+        .post("/api/articles/trash-me/restore", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "owner_only");
+    let (status, restored, _) = owner
+        .post("/api/articles/trash-me/restore", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["article"]["slug"], "trash-me");
+    let (status, state, _) = owner.get("/api/articles/trash-me").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state["document"]["markdown"], "keep this content");
+    let media = owner.raw_get(&attachment_url).await;
+    assert_eq!(media.status(), StatusCode::OK);
+    let (status, body, _) = owner
+        .post("/api/articles/trash-me/restore", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "not_deleted");
+
+    // Delete again and purge after the retention cutoff.
+    let (status, _, _) = owner
+        .delete(
+            "/api/articles/trash-me",
+            Some(json!({ "confirm": "trash-me" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let db_path = server.data_dir.join("writer.db");
+    let article_id: String = {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.query_row(
+            "SELECT id FROM articles WHERE slug = 'trash-me'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert!(server.data_dir.join("uploads").join(&article_id).exists());
+    let purged = writer::purge_deleted_articles(&server.state, writer::repo::now_secs() + 60).await;
+    assert_eq!(purged, 1);
+    assert!(!server.data_dir.join("uploads").join(&article_id).exists());
+    let (status, _, _) = owner
+        .post("/api/articles/trash-me/restore", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// ---------------------------------------------------------------------------
+// M3: profile, avatar, my articles, favorite/pin, activity
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn profile_avatar_my_articles_favorites_and_activity() {
+    let server = start_server().await;
+    let owner = Browser::new(&server, &fp("me-owner")).await;
+    let member = Browser::new(&server, &fp("me-member")).await;
+    let stranger = Browser::new(&server, &fp("me-stranger")).await;
+
+    let (status, profile, _) = owner.get("/api/me/profile").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(profile["anonName"].as_str().unwrap().starts_with("Anon"));
+    assert_eq!(profile["nickname"], Value::Null);
+    assert_eq!(profile["avatarUrl"], Value::Null);
+    let anon_name = profile["anonName"].as_str().unwrap().to_string();
+
+    let (status, body, _) = owner
+        .patch("/api/me/profile", json!({ "nickname": "  Alice  " }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["nickname"], "Alice");
+    assert_eq!(body["anonName"], anon_name);
+    let (status, body, _) = owner
+        .patch("/api/me/profile", json!({ "nickname": "x".repeat(33) }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "nickname_too_long");
+
+    let (status, body) = owner
+        .upload(
+            "/api/me/avatar",
+            "file",
+            "me.png",
+            sample_png(40, 24),
+            "image/png",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let avatar_url = body["avatarUrl"].as_str().unwrap().to_string();
+    assert!(avatar_url.starts_with("/api/avatars/"));
+    let (_, profile, _) = owner.get("/api/me/profile").await;
+    assert_eq!(profile["nickname"], "Alice");
+    assert_eq!(profile["avatarUrl"], avatar_url);
+    let raw = Client::new();
+    let avatar = raw
+        .get(format!("{}{}", server.base, avatar_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(avatar.status(), StatusCode::OK);
+    assert_eq!(avatar.headers().get("content-type").unwrap(), "image/webp");
+    let bytes = avatar.bytes().await.unwrap();
+    assert!(bytes.starts_with(b"RIFF"));
+    assert_eq!(&bytes[8..12], b"WEBP");
+    let (status, body) = owner
+        .upload(
+            "/api/me/avatar",
+            "file",
+            "bad.png",
+            b"not an image".to_vec(),
+            "image/png",
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_image_type");
+
+    owner.create_article(json!({ "slug": "mine" })).await;
+    let (status, member_state, _) = member.get("/api/articles/mine").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(member_state["article"]["role"], "editor");
+    assert_eq!(member_state["article"]["canComment"], true);
+
+    let (status, mine, _) = owner.get("/api/me/articles").await;
+    assert_eq!(status, StatusCode::OK);
+    let owner_entry = mine["articles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["slug"] == "mine")
+        .cloned()
+        .unwrap();
+    assert_eq!(owner_entry["role"], "owner");
+    assert_eq!(owner_entry["favorite"], false);
+    assert_eq!(owner_entry["pinned"], false);
+    assert!(owner_entry["lastOpenedAt"].as_i64().is_some());
+    assert_eq!(owner_entry["unread"], false);
+
+    let (_, member_mine, _) = member.get("/api/me/articles").await;
+    let member_entry = member_mine["articles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["slug"] == "mine")
+        .cloned()
+        .unwrap();
+    assert_eq!(member_entry["role"], "editor");
+
+    let (status, toggled, _) = member
+        .patch(
+            "/api/me/articles/mine",
+            json!({ "favorite": true, "pinned": true }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(toggled["favorite"], true);
+    assert_eq!(toggled["pinned"], true);
+    let (_, member_mine, _) = member.get("/api/me/articles").await;
+    let member_entry = member_mine["articles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["slug"] == "mine")
+        .cloned()
+        .unwrap();
+    assert_eq!(member_entry["favorite"], true);
+    assert_eq!(member_entry["pinned"], true);
+    let (status, body, _) = stranger
+        .patch("/api/me/articles/mine", json!({ "favorite": true }))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "not_a_member");
+
+    let (status, activity, _) = owner.get("/api/me/activity").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(activity["recentArticles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["slug"] == "mine"));
+    assert!(activity["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["event"] == "article_created"));
+
+    // Clearing the nickname returns the anonymous name.
+    let (status, profile, _) = owner
+        .patch("/api/me/profile", json!({ "nickname": null }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(profile["nickname"], Value::Null);
+}
+
+// ---------------------------------------------------------------------------
+// M3: members, bans, edit requests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn members_bans_and_edit_requests() {
+    let server = start_server().await;
+    let owner = Browser::new(&server, &fp("team-owner")).await;
+    let member = Browser::new(&server, &fp("team-member")).await;
+    let rejected = Browser::new(&server, &fp("team-rejected")).await;
+    owner.create_article(json!({ "slug": "team" })).await;
+    owner
+        .patch("/api/articles/team", json!({ "locked": true }))
+        .await;
+
+    let (_, state, _) = member.get("/api/articles/team").await;
+    assert_eq!(state["article"]["isMember"], false);
+    assert_eq!(state["article"]["canEdit"], false);
+    assert_eq!(state["article"]["role"], "viewer");
+
+    let (status, body, _) = owner
+        .post(
+            "/api/articles/team/request-edit",
+            json!({ "message": "me too" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "already_editor");
+
+    let (status, body, _) = member
+        .post(
+            "/api/articles/team/request-edit",
+            json!({ "message": "please" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, reqs, _) = owner.get("/api/articles/team/requests").await;
+    assert_eq!(status, StatusCode::OK);
+    let pending = reqs["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["status"] == "pending")
+        .unwrap();
+    let member_identity = pending["identityId"].as_str().unwrap().to_string();
+    let (status, body, _) = member.get("/api/articles/team/requests").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "owner_only");
+
+    let (status, _, _) = owner
+        .post(
+            &format!("/api/articles/team/requests/{member_identity}/approve"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, state, _) = member.get("/api/articles/team").await;
+    assert_eq!(state["article"]["isMember"], true);
+    assert_eq!(state["article"]["canEdit"], true);
+    let (status, body, _) = owner
+        .post(
+            &format!("/api/articles/team/requests/{member_identity}/approve"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "request_decided");
+
+    let (status, _, _) = rejected
+        .post("/api/articles/team/request-edit", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, reqs, _) = owner.get("/api/articles/team/requests").await;
+    let rejected_id = reqs["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["status"] == "pending")
+        .unwrap()["identityId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, _, _) = owner
+        .post(
+            &format!("/api/articles/team/requests/{rejected_id}/reject"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, state, _) = rejected.get("/api/articles/team").await;
+    assert_eq!(state["article"]["isMember"], false);
+
+    let (status, members, _) = owner.get("/api/articles/team/members").await;
+    assert_eq!(status, StatusCode::OK);
+    let members_json = members["members"].as_array().unwrap();
+    assert!(members_json.iter().any(|m| m["isOwner"] == true));
+    assert!(members_json
+        .iter()
+        .any(|m| m["identityId"] == member_identity));
+    let owner_identity = members_json.iter().find(|m| m["isOwner"] == true).unwrap()["identityId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, body, _) = member.get("/api/articles/team/members").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "owner_only");
+
+    // Removed members are banned, kicked from realtime and cannot request again.
+    let mut member_ws = member.connect_ws("/api/articles/team/ws").await;
+    let _ = ws_event_of_type(&mut member_ws, "sync_state", WAIT).await;
+    let (status, _, _) = owner
+        .delete(
+            &format!("/api/articles/team/members/{member_identity}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let banned_event = ws_event_of_type(&mut member_ws, "identity_banned", WAIT).await;
+    assert_eq!(banned_event["type"], "identity_banned");
+    ws_expect_closed(&mut member_ws, WAIT).await;
+    let (status, body, _) = member.get("/api/articles/team").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "banned");
+    let (status, body, _) = member
+        .post("/api/articles/team/request-edit", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "banned");
+    let (status, body, _) = owner
+        .delete(
+            &format!("/api/articles/team/members/{owner_identity}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "cannot_remove_owner");
+    let (_, members, _) = owner.get("/api/articles/team/members").await;
+    assert_eq!(members["bans"][0]["identityId"], member_identity);
+
+    // Lifting the ban lets the identity access the article again.
+    let (status, _, _) = owner
+        .delete(&format!("/api/articles/team/bans/{member_identity}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, members, _) = owner.get("/api/articles/team/members").await;
+    assert_eq!(members["bans"].as_array().unwrap().len(), 0);
+    let (status, state, _) = member.get("/api/articles/team").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state["article"]["role"], "viewer");
+    let (status, _, _) = member
+        .post("/api/articles/team/request-edit", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body, _) = owner
+        .delete(&format!("/api/articles/team/bans/{member_identity}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "ban_not_found");
+}
+
+// ---------------------------------------------------------------------------
+// M3: recovery codes, one-time pairing tokens, owner devices
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn recovery_pairing_and_owner_devices() {
+    let server = start_server().await;
+    let owner = Browser::new(&server, &fp("vault-owner")).await;
+    let device = Browser::new(&server, &fp("vault-device")).await;
+    let recovered = Browser::new(&server, &fp("vault-recovered")).await;
+    let stranger = Browser::new(&server, &fp("vault-stranger")).await;
+    owner
+        .create_article(json!({ "slug": "vault", "visibility": "private", "pin": "1234" }))
+        .await;
+
+    // One-time pairing token.
+    let (status, pair, _) = owner.post("/api/articles/vault/pair", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{pair}");
+    let pair_token = pair["token"].as_str().unwrap().to_string();
+    assert!(pair["url"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("/vault?pair={pair_token}")));
+    let (status, paired, headers) = device
+        .post("/api/pair", json!({ "token": pair_token }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{paired}");
+    assert_eq!(paired["slug"], "vault");
+    let owner_cookie = headers.get("set-cookie").unwrap().to_str().unwrap();
+    assert!(owner_cookie.starts_with("wr_o_"));
+    let (status, state, _) = device.get("/api/articles/vault").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state["article"]["isOwner"], true);
+    let (status, body, _) = recovered
+        .post("/api/pair", json!({ "token": pair_token }))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "invalid_pair_token");
+
+    let (status, devices, _) = owner.get("/api/articles/vault/devices").await;
+    assert_eq!(status, StatusCode::OK);
+    let device_id = devices["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["primary"] == false)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let primary = devices["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["primary"] == true)
+        .unwrap()
+        .clone();
+    assert_eq!(primary["current"], true);
+    assert_eq!(primary["revocable"], false);
+    let (status, body, _) = device
+        .delete(&format!("/api/articles/vault/devices/{device_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "cannot_revoke_current");
+    let (status, body, _) = stranger.get("/api/articles/vault/devices").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "owner_only");
+    let (status, _, _) = owner
+        .delete(&format!("/api/articles/vault/devices/{device_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body, _) = device.get("/api/articles/vault").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "password_required");
+
+    // Recovery code generation (hashed at rest) and recovery.
+    let (status, recovery, _) = owner.post("/api/articles/vault/recovery", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{recovery}");
+    let code = recovery["code"].as_str().unwrap().to_string();
+    assert!(code.matches('-').count() >= 4);
+    let (status, status_body, _) = owner.get("/api/articles/vault/recovery").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status_body["hasRecoveryCode"], true);
+    {
+        let db_path = server.data_dir.join("writer.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let hash: String = conn
+            .query_row(
+                "SELECT code_hash FROM owner_recovery WHERE article_id = (SELECT id FROM articles WHERE slug = 'vault')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(hash.len(), 64);
+        assert!(!hash.contains(&code.replace('-', "").to_ascii_lowercase()));
+    }
+    let (status, body, _) = recovered
+        .post(
+            "/api/articles/vault/recover",
+            json!({ "code": "AAAA-BBBB-CCCC-DDDD-EEEE" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "invalid_recovery_code");
+    let (status, recovered_body, headers) = recovered
+        .post(
+            "/api/articles/vault/recover",
+            json!({ "code": code.to_ascii_lowercase().replace('-', " ") }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{recovered_body}");
+    let cookie = headers.get("set-cookie").unwrap().to_str().unwrap();
+    assert!(cookie.starts_with("wr_o_"));
+    let (status, state, _) = recovered.get("/api/articles/vault").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state["article"]["isOwner"], true);
+    let (_, devices, _) = owner.get("/api/articles/vault/devices").await;
+    assert!(devices["devices"].as_array().unwrap().len() >= 2);
+
+    // Rate limit invalid recovery codes and pairing tokens.
+    owner.create_article(json!({ "slug": "vault2" })).await;
+    let attacker = Browser::new(&server, &fp("vault-attacker")).await;
+    for _ in 0..5 {
+        let (status, body, _) = attacker
+            .post(
+                "/api/articles/vault2/recover",
+                json!({ "code": "0000-0000-0000-0000-0000" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    }
+    let (status, body, _) = attacker
+        .post(
+            "/api/articles/vault2/recover",
+            json!({ "code": "0000-0000-0000-0000-0000" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"], "too_many_attempts");
+
+    let mut pair_blocked = false;
+    for _ in 0..6 {
+        let (status, body, _) = attacker
+            .post(
+                "/api/pair",
+                json!({ "token": "deadbeefdeadbeefdeadbeefdeadbeef" }),
+            )
+            .await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            assert_eq!(body["error"], "too_many_attempts");
+            pair_blocked = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    }
+    assert!(pair_blocked, "pairing exchange rate limit did not trigger");
+}
+
+// ---------------------------------------------------------------------------
+// M3: share links (read/comment roles) and comments
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn share_links_roles_and_comments() {
+    let server = start_server().await;
+    let owner = Browser::new(&server, &fp("share-owner")).await;
+    let reader = Browser::new(&server, &fp("share-reader")).await;
+    let commenter = Browser::new(&server, &fp("share-commenter")).await;
+    let outsider = Browser::new(&server, &fp("share-outsider")).await;
+    owner
+        .create_article(json!({ "slug": "shared-doc", "visibility": "private", "pin": "5555" }))
+        .await;
+    owner
+        .patch("/api/articles/shared-doc", json!({ "locked": true }))
+        .await;
+
+    let (status, read_share, _) = owner
+        .post(
+            "/api/articles/shared-doc/shares",
+            json!({ "role": "read", "label": "viewer link" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{read_share}");
+    let read_token = read_share["token"].as_str().unwrap().to_string();
+    let read_id = read_share["id"].as_str().unwrap().to_string();
+    assert!(read_share["url"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("/shared-doc?share={read_token}")));
+    let (status, comment_share, _) = owner
+        .post(
+            "/api/articles/shared-doc/shares",
+            json!({ "role": "comment", "label": "comment link" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let comment_token = comment_share["token"].as_str().unwrap().to_string();
+    let (status, body, _) = outsider
+        .post("/api/articles/shared-doc/shares", json!({ "role": "read" }))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "owner_only");
+    let (status, body, _) = owner
+        .post(
+            "/api/articles/shared-doc/shares",
+            json!({ "role": "admin" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_role");
+
+    // Reader: can view private+locked via share cookie, cannot edit or comment.
+    let (status, exchanged, _) = reader
+        .post("/api/share", json!({ "token": read_token }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{exchanged}");
+    assert_eq!(exchanged["role"], "read");
+    let (status, state, _) = reader.get("/api/articles/shared-doc").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state["article"]["role"], "viewer");
+    assert_eq!(state["article"]["canEdit"], false);
+    assert_eq!(state["article"]["canComment"], false);
+    let (status, body, _) = reader
+        .post("/api/articles/shared-doc/comments", json!({ "body": "hi" }))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "read_only");
+    let (status, _) = reader
+        .upload(
+            "/api/articles/shared-doc/attachments",
+            "file",
+            "x.png",
+            sample_png(2, 2),
+            "image/png",
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let mut reader_ws = reader.connect_ws("/api/articles/shared-doc/ws").await;
+    let _ = ws_event_of_type(&mut reader_ws, "sync_state", WAIT).await;
+    ws_send(
+        &mut reader_ws,
+        json!({ "type": "update", "update": YrsClient::new().append_update("nope") }),
+    )
+    .await;
+    let error = ws_event_of_type(&mut reader_ws, "error", WAIT).await;
+    assert_eq!(error["code"], "read_only");
+
+    // Commenter: view + comment, still cannot edit.
+    let (status, exchanged, _) = commenter
+        .post("/api/share", json!({ "token": comment_token }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(exchanged["role"], "comment");
+    let (status, state, _) = commenter.get("/api/articles/shared-doc").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state["article"]["role"], "comment");
+    assert_eq!(state["article"]["canEdit"], false);
+    assert_eq!(state["article"]["canComment"], true);
+    let mut owner_ws = owner.connect_ws("/api/articles/shared-doc/ws").await;
+    let _ = ws_event_of_type(&mut owner_ws, "sync_state", WAIT).await;
+    let (status, created, _) = commenter
+        .post(
+            "/api/articles/shared-doc/comments",
+            json!({ "body": "Looks good", "quote": "intro" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let comment_id = created["id"].as_str().unwrap().to_string();
+    let comment_event = ws_event_of_type(&mut owner_ws, "comments_updated", WAIT).await;
+    assert_eq!(comment_event["count"], 1);
+    assert_eq!(comment_event["added"], true);
+    assert!(comment_event["by"].as_i64().is_some());
+    let (status, list, _) = reader.get("/api/articles/shared-doc/comments").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["comments"].as_array().unwrap().len(), 1);
+    assert_eq!(list["comments"][0]["body"], "Looks good");
+    assert_eq!(list["comments"][0]["quote"], "intro");
+    assert_eq!(list["comments"][0]["canDelete"], false);
+    let (status, deleted, _) = reader
+        .delete(
+            &format!("/api/articles/shared-doc/comments/{comment_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(deleted["error"], "not_allowed");
+    let (status, resolved, _) = commenter
+        .post(
+            &format!("/api/articles/shared-doc/comments/{comment_id}/resolve"),
+            json!({ "resolved": true }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resolved["resolved"], true);
+    let (status, _, _) = commenter
+        .delete(
+            &format!("/api/articles/shared-doc/comments/{comment_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let comment_event = ws_event_of_type(&mut owner_ws, "comments_updated", WAIT).await;
+    assert_eq!(comment_event["count"], 0);
+    assert_eq!(comment_event["added"], false);
+    let (status, _) = commenter
+        .upload(
+            "/api/articles/shared-doc/attachments",
+            "file",
+            "x.png",
+            sample_png(2, 2),
+            "image/png",
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Owner sees and revokes share links; revocation removes access.
+    let (status, shares, _) = owner.get("/api/articles/shared-doc/shares").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shares["shares"].as_array().unwrap().len(), 2);
+    let (status, _, _) = owner
+        .delete(&format!("/api/articles/shared-doc/shares/{read_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body, _) = reader.get("/api/articles/shared-doc").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "password_required");
+    let (_, shares, _) = owner.get("/api/articles/shared-doc/shares").await;
+    assert!(shares["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"] == read_id && s["active"] == false));
+}
+
+// ---------------------------------------------------------------------------
+// M3: history snapshots, diff, restore, stats, OG cover
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn history_snapshots_diff_restore_stats_and_og() {
+    let server = start_server().await;
+    let owner = Browser::new(&server, &fp("hist-owner")).await;
+    let member = Browser::new(&server, &fp("hist-member")).await;
+    owner.create_article(json!({ "slug": "history-doc" })).await;
+    member.get("/api/articles/history-doc").await;
+
+    let mut ws = owner.connect_ws("/api/articles/history-doc/ws").await;
+    let sync = ws_event_of_type(&mut ws, "sync_state", WAIT).await;
+    let mut client = YrsClient::new();
+    client.apply_b64(sync["update"].as_str().unwrap());
+
+    let update1 = client.append_update("first version");
+    ws_send(&mut ws, json!({ "type": "update", "update": update1 })).await;
+    ws_send_snapshot(&mut ws, "# Chapter One\n\nfirst version", "first version").await;
+    let mut snapshots = Vec::new();
+    for _ in 0..60 {
+        let (_, history, _) = owner.get("/api/articles/history-doc/history").await;
+        snapshots = history["snapshots"].as_array().cloned().unwrap_or_default();
+        if !snapshots.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !snapshots.is_empty(),
+        "auto initial snapshot was not created"
+    );
+    let first_id = snapshots[0]["id"].as_i64().unwrap();
+    assert_eq!(snapshots[0]["kind"], "auto");
+    let (status, body, _) = member.get("/api/articles/history-doc/history").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "owner_only");
+
+    // Second version + manual snapshot.
+    let update2 = client.append_update(" second version");
+    ws_send(&mut ws, json!({ "type": "update", "update": update2 })).await;
+    ws_send_snapshot(
+        &mut ws,
+        "# Chapter One\n\nfirst version second version",
+        "first version second version",
+    )
+    .await;
+    for _ in 0..60 {
+        let (_, state, _) = owner.get("/api/articles/history-doc").await;
+        if state["document"]["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("second version")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (status, manual, _) = owner
+        .post(
+            "/api/articles/history-doc/history",
+            json!({ "label": "Before cleanup" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{manual}");
+    let second_id = manual["id"].as_i64().unwrap();
+    assert_eq!(manual["snapshot"]["label"], "Before cleanup");
+
+    let (status, diff, _) = owner
+        .get(&format!(
+            "/api/articles/history-doc/history/{first_id}/diff"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{diff}");
+    assert!(diff["additions"].as_i64().unwrap() >= 1);
+    assert!(diff["unified"]
+        .as_str()
+        .unwrap()
+        .contains("+ first version second version"));
+    let (status, diff2, _) = owner
+        .get(&format!(
+            "/api/articles/history-doc/history/{first_id}/diff?against={second_id}"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(diff2["to"]["id"], second_id);
+
+    let (status, body, _) = member
+        .post(
+            &format!("/api/articles/history-doc/history/{first_id}/restore"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "owner_only");
+    let (status, restored, _) = owner
+        .post(
+            &format!("/api/articles/history-doc/history/{first_id}/restore"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    let replaced = ws_event_of_type(&mut ws, "doc_replaced", WAIT).await;
+    assert!(replaced["update"].is_string());
+    let (status, state, _) = owner.get("/api/articles/history-doc").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        state["document"]["markdown"],
+        "# Chapter One\n\nfirst version"
+    );
+    let db_path = server.data_dir.join("writer.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let bytes: Vec<u8> = conn
+            .query_row(
+                "SELECT state FROM documents WHERE article_id = (SELECT id FROM articles WHERE slug = 'history-doc')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(yrs_text(&yrs_doc_from_state(&bytes)), "first version");
+    }
+    let mut fresh_ws = owner.connect_ws("/api/articles/history-doc/ws").await;
+    let sync = ws_event_of_type(&mut fresh_ws, "sync_state", WAIT).await;
+    let mut fresh_client = YrsClient::new();
+    fresh_client.apply_b64(sync["update"].as_str().unwrap());
+    assert_eq!(fresh_client.text(), "first version");
+
+    // Stats: public visits are hashed and deduplicated; owner-only view.
+    let (status, stats0, _) = owner.get("/api/articles/history-doc/stats").await;
+    assert_eq!(status, StatusCode::OK);
+    let views_before = stats0["views"].as_i64().unwrap();
+    let anonymous = Client::builder().cookie_store(true).build().unwrap();
+    for _ in 0..2 {
+        let page = anonymous
+            .get(format!("{}/history-doc", server.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+    }
+    let (status, stats, _) = owner.get("/api/articles/history-doc/stats").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(stats["views"].as_i64().unwrap() > views_before);
+    assert!(stats["unique"].as_i64().unwrap() >= 1);
+    let (status, body, _) = member.get("/api/articles/history-doc/stats").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "owner_only");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let hashes: Vec<String> = conn
+            .prepare("SELECT visitor_hash FROM visit_log")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!hashes.is_empty());
+        for hash in hashes {
+            assert_eq!(hash.len(), 64);
+            assert_ne!(hash, "127.0.0.1");
+        }
+    }
+
+    // Dynamic OG SVG cover + SEO metadata anchors.
+    let page = anonymous
+        .get(format!("{}/history-doc", server.base))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("og.svg"));
+    assert!(page.contains("id=\"chapter-one\""));
+    assert!(page.contains("md-anchor"));
+    let og = anonymous
+        .get(format!("{}/api/articles/history-doc/og.svg", server.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(og.status(), StatusCode::OK);
+    assert!(og
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("image/svg+xml"));
+    let svg = og.text().await.unwrap();
+    assert!(svg.contains("<svg"));
+    assert!(svg.contains("/history-doc"));
+    assert!(svg.contains("first version"));
+
+    owner
+        .patch(
+            "/api/articles/history-doc",
+            json!({ "visibility": "private", "pin": "4321" }),
+        )
+        .await;
+    let hidden_og = anonymous
+        .get(format!("{}/api/articles/history-doc/og.svg", server.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hidden_og.status(), StatusCode::NOT_FOUND);
+}
+
+// ---------------------------------------------------------------------------
+// M3: HTML/PDF/ZIP exports and heading anchors
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn html_pdf_zip_exports_and_heading_anchors() {
+    let server = start_server().await;
+    let owner = Browser::new(&server, &fp("export-owner")).await;
+    owner.create_article(json!({ "slug": "export-doc" })).await;
+
+    let (status, uploaded) = owner
+        .upload(
+            "/api/articles/export-doc/attachments",
+            "file",
+            "photo.png",
+            sample_png(12, 8),
+            "image/png",
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let attachment_url = uploaded["url"].as_str().unwrap().to_string();
+    let attachment_id = uploaded["id"].as_str().unwrap().to_string();
+    let filename = uploaded["filename"].as_str().unwrap().to_string();
+
+    let mut ws = owner.connect_ws("/api/articles/export-doc/ws").await;
+    let _ = ws_event_of_type(&mut ws, "sync_state", WAIT).await;
+    let markdown =
+        format!("# Chapter One\n\nhello **world**\n\n## Chapter One\n\n![pic]({attachment_url})");
+    ws_send_snapshot(&mut ws, &markdown, "Chapter One\n\nhello world").await;
+    for _ in 0..40 {
+        let (_, state, _) = owner.get("/api/articles/export-doc").await;
+        if state["document"]["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Chapter One")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let html = owner
+        .raw_get("/api/articles/export-doc/export?format=html")
+        .await;
+    assert_eq!(html.status(), StatusCode::OK);
+    assert!(html
+        .headers()
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("export-doc.html"));
+    let html_text = html.text().await.unwrap();
+    assert!(html_text.contains("<!doctype html>"));
+    assert!(html_text.contains("id=\"chapter-one\""));
+    assert!(html_text.contains("id=\"chapter-one-2\""));
+    assert!(html_text.contains("hello <strong>world</strong>"));
+    assert!(html_text.contains(&format!(
+        "{}/api/articles/export-doc/attachments/{attachment_id}",
+        server.base
+    )));
+
+    let pdf = owner
+        .raw_get("/api/articles/export-doc/export?format=pdf")
+        .await;
+    assert_eq!(pdf.status(), StatusCode::OK);
+    assert!(pdf
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("text/html"));
+    let pdf_text = pdf.text().await.unwrap();
+    assert!(pdf_text.contains("print-hint"));
+    assert!(pdf_text.contains("@media print"));
+
+    let zip_resp = owner
+        .raw_get("/api/articles/export-doc/export?format=zip")
+        .await;
+    assert_eq!(zip_resp.status(), StatusCode::OK);
+    assert_eq!(
+        zip_resp.headers().get("content-type").unwrap(),
+        "application/zip"
+    );
+    assert!(zip_resp
+        .headers()
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("export-doc.zip"));
+    let zip_bytes = zip_resp.bytes().await.unwrap();
+    assert!(zip_bytes.starts_with(b"PK\x03\x04"));
+    assert!(zip_bytes.windows(13).any(|w| w == b"export-doc.md"));
+    let image_entry = format!("images/{filename}");
+    assert!(zip_bytes
+        .windows(image_entry.len())
+        .any(|w| w == image_entry.as_bytes()));
+    let png_signature = [0x89u8, b'P', b'N', b'G'];
+    assert!(zip_bytes.windows(4).any(|w| w == png_signature));
+
+    let seo_page = owner.raw_get("/export-doc").await.text().await.unwrap();
+    assert!(seo_page.contains("<h2 id=\"chapter-one\" class=\"md-h md-h1\">"));
+    assert!(seo_page.contains("class=\"md-anchor\""));
+    assert!(seo_page.contains("/api/articles/export-doc/og.svg"));
+
+    let (status, body, _) = owner
+        .get("/api/articles/export-doc/export?format=exe")
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_format");
 }

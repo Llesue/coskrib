@@ -1,3 +1,5 @@
+import { dateLocale } from "./i18n-core.js";
+
 const ANON_COLORS = [
   "#B84A2B",
   "#2F6F8F",
@@ -13,17 +15,38 @@ const ANON_COLORS = [
   "#7B4FA3",
 ];
 
+export function slugifyHeading(text) {
+  let out = "";
+  let lastDash = false;
+  for (const ch of String(text || "").toLowerCase()) {
+    if (/[\p{L}\p{N}]/u.test(ch)) {
+      out += ch;
+      lastDash = false;
+    } else if ((/\s/.test(ch) || ch === "-") && out && !lastDash) {
+      out += "-";
+      lastDash = true;
+    }
+  }
+  const trimmed = out.replace(/^-+|-+$/g, "");
+  return trimmed || "section";
+}
+
 export function anonColor(anonNumber) {
   return ANON_COLORS[Math.abs(Number(anonNumber) || 0) % ANON_COLORS.length];
 }
 
-export function anonInitials(anonName) {
-  const digits = String(anonName || "").replace(/\D/g, "");
+export function anonNumberFromName(value) {
+  const digits = String(value ?? "").replace(/\D/g, "");
+  return digits ? Number(digits) : 0;
+}
+
+export function anonInitials(value) {
+  const digits = String(value ?? "").replace(/\D/g, "");
   return digits ? digits.slice(-2).padStart(2, "0") : "··";
 }
 
 export function formatFullTime(tsSeconds) {
-  return new Date(tsSeconds * 1000).toLocaleString("zh-CN", {
+  return new Date(tsSeconds * 1000).toLocaleString(dateLocale(), {
     year: "numeric",
     month: "long",
     day: "numeric",
@@ -132,6 +155,16 @@ export function isSafeLinkUrl(raw) {
   const value = String(raw ?? "").trim();
   if (!URL_SCHEME.test(value)) return false;
   return !hasUnsafeUrlChars(value);
+}
+
+export function imageVariantUrl(url, variant) {
+  const base = String(url ?? "").split("?")[0];
+  return `${base}?variant=${encodeURIComponent(variant)}`;
+}
+
+export function imageDownloadUrl(url) {
+  const base = String(url ?? "").split("?")[0];
+  return `${base}?download=1`;
 }
 
 export function truncateText(value, max = 80) {

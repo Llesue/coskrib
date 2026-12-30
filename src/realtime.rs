@@ -61,6 +61,25 @@ pub enum ServerEvent {
     },
     ArticleDeleted,
     AccessRevoked,
+    /// Sent when an owner restores a historical snapshot; clients reload.
+    DocReplaced {
+        update: String,
+    },
+    /// Plain Markdown snapshot broadcast for native clients that do not speak Yjs.
+    ContentSnapshot {
+        markdown: String,
+        #[serde(rename = "updatedAt")]
+        updated_at: i64,
+    },
+    /// Sent when an identity is removed/banned from an article.
+    IdentityBanned,
+    /// Sent after comments are added or removed so clients can keep the
+    /// header comment count in sync without polling.
+    CommentsUpdated {
+        count: usize,
+        added: bool,
+        by: Option<i64>,
+    },
     Error {
         code: String,
         message: String,
@@ -82,6 +101,7 @@ pub struct Room {
     next_sub_id: AtomicU64,
     doc: Arc<Mutex<Doc>>,
     dirty: Arc<AtomicBool>,
+    version: Arc<AtomicU64>,
     closed: Arc<AtomicBool>,
     notify: Arc<Notify>,
 }
@@ -96,6 +116,7 @@ impl Room {
             next_sub_id: AtomicU64::new(1),
             doc: Arc::new(Mutex::new(doc)),
             dirty: Arc::new(AtomicBool::new(false)),
+            version: Arc::new(AtomicU64::new(0)),
             closed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
         }
@@ -107,6 +128,7 @@ impl Room {
         let room_id = self.article_id.clone();
         let doc = self.doc.clone();
         let dirty = self.dirty.clone();
+        let version = self.version.clone();
         let closed = self.closed.clone();
         let notify = self.notify.clone();
 
@@ -122,6 +144,7 @@ impl Room {
                     if !dirty.swap(false, Ordering::SeqCst) {
                         break;
                     }
+                    let version_before = version.load(Ordering::SeqCst);
                     let doc_for_encode = doc.clone();
                     let encoded = tokio::task::spawn_blocking(move || {
                         let guard = lock_doc(&doc_for_encode);
@@ -137,8 +160,12 @@ impl Room {
                         }
                     };
                     let article_id = room_id.clone();
+                    let version_for_save = version.clone();
                     let saved = db
                         .call(move |conn| {
+                            if version_for_save.load(Ordering::SeqCst) != version_before {
+                                return Ok(());
+                            }
                             repo::save_document_state(conn, &article_id, &state, repo::now_secs())
                                 .map_err(ApiError::from)
                         })
@@ -231,6 +258,30 @@ impl Room {
         });
     }
 
+    pub async fn current_state_bytes(&self) -> Result<Vec<u8>, String> {
+        let doc = self.doc.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = lock_doc(&doc);
+            crdt::encode_state(&guard)
+        })
+        .await
+        .map_err(|err| format!("encode task failed: {err}"))
+    }
+
+    /// Replaces the authoritative in-memory document with a snapshot state and
+    /// returns the base64-encoded full state update.
+    pub async fn replace_doc_from_state(&self, state: Vec<u8>) -> Result<String, String> {
+        let new_doc = crdt::doc_from_state(&state)?;
+        let encoded = {
+            let mut guard = lock_doc(&self.doc);
+            *guard = new_doc;
+            crdt::encode_state(&guard)
+        };
+        self.version.fetch_add(1, Ordering::SeqCst);
+        self.dirty.store(false, Ordering::SeqCst);
+        Ok(crdt::encode_b64(&encoded))
+    }
+
     pub async fn current_state_b64(&self) -> Result<String, String> {
         let doc = self.doc.clone();
         let bytes = tokio::task::spawn_blocking(move || {
@@ -279,6 +330,7 @@ impl Room {
         })
         .await
         .map_err(|err| format!("apply task failed: {err}"))??;
+        self.version.fetch_add(1, Ordering::SeqCst);
         self.dirty.store(true, Ordering::SeqCst);
         self.notify.notify_one();
         Ok(())
@@ -338,6 +390,44 @@ impl Room {
                 sub.can_edit = true;
             }
         }
+    }
+
+    /// Closes every subscription belonging to one identity (removed member or
+    /// banned visitor) and clears its awareness entries.
+    pub fn kick_identity(&self, identity_id: &str, event: ServerEvent) -> usize {
+        let ids: Vec<u64> = self
+            .subs
+            .iter()
+            .filter(|entry| entry.value().user_id == identity_id)
+            .map(|entry| *entry.key())
+            .collect();
+        let mut removed_clients = Vec::new();
+        let count = ids.len();
+        for id in ids {
+            if let Some((_, sub)) = self.subs.remove(&id) {
+                let _ = sub.tx.try_send(event.clone());
+                drop(sub.tx);
+                let client_ids: Vec<u64> = self
+                    .awareness
+                    .iter()
+                    .filter(|entry| entry.value().sub_id == id)
+                    .map(|entry| *entry.key())
+                    .collect();
+                for client_id in client_ids {
+                    self.awareness.remove(&client_id);
+                    removed_clients.push(client_id);
+                }
+            }
+        }
+        if !removed_clients.is_empty() {
+            self.broadcast(ServerEvent::AwarenessRemove {
+                client_ids: removed_clients,
+            });
+        }
+        if count > 0 {
+            self.broadcast_presence();
+        }
+        count
     }
 
     /// Closes all non-owner subscriptions because their PIN access was revoked.

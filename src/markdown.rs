@@ -99,6 +99,7 @@ pub struct RenderedDocument {
 struct Renderer<'a> {
     slug: &'a str,
     first_image: Option<String>,
+    heading_ids: std::collections::HashMap<String, usize>,
 }
 
 impl<'a> Renderer<'a> {
@@ -106,6 +107,18 @@ impl<'a> Renderer<'a> {
         Self {
             slug,
             first_image: None,
+            heading_ids: std::collections::HashMap::new(),
+        }
+    }
+
+    fn next_heading_id(&mut self, text: &str) -> String {
+        let base = slugify_heading(text);
+        let count = self.heading_ids.entry(base.clone()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            base
+        } else {
+            format!("{base}-{}", *count)
         }
     }
 
@@ -145,7 +158,8 @@ impl<'a> Renderer<'a> {
                             self.first_image = Some(url.clone());
                         }
                         out.push_str(&format!(
-                            "<img class=\"md-img\" src=\"{}\" alt=\"{}\" loading=\"lazy\" decoding=\"async\">",
+                            "<img class=\"md-img\" src=\"{}?variant=thumb\" data-preview=\"{}?variant=preview\" alt=\"{}\" loading=\"lazy\" decoding=\"async\">",
+                            escape_html(&url),
                             escape_html(&url),
                             escape_html(&alt)
                         ));
@@ -399,6 +413,28 @@ fn closing_fence(trimmed: &str, open_ticks: usize) -> bool {
     ticks >= open_ticks && trimmed[ticks..].trim().is_empty()
 }
 
+/// Stable GitHub-style anchor id derived from heading text. Inline markdown
+/// punctuation is ignored; duplicate headings receive `-2`, `-3`, ... suffixes.
+pub fn slugify_heading(text: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in text.chars().flat_map(|ch| ch.to_lowercase()) {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            last_dash = false;
+        } else if (ch.is_whitespace() || ch == '-') && !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "section".to_string()
+    } else {
+        trimmed
+    }
+}
+
 /// ATX heading: 1-3 leading `#` followed by a space. Four or more `#` are not
 /// headings in this dialect (matching the editor schema).
 fn parse_heading(trimmed: &str) -> Option<(usize, &str)> {
@@ -408,6 +444,11 @@ fn parse_heading(trimmed: &str) -> Option<(usize, &str)> {
     }
     let rest = trimmed[hashes..].strip_prefix(' ')?;
     Some((hashes, rest))
+}
+
+/// Horizontal rule: `----` (canonical exported form) or `***` / `___`.
+fn parse_horizontal_rule(trimmed: &str) -> bool {
+    matches!(trimmed, "----" | "***" | "___")
 }
 
 /// Renders a Markdown snapshot into sanitized HTML for public SEO pages.
@@ -457,7 +498,18 @@ pub fn render_document_html(markdown: &str, slug: &str) -> RenderedDocument {
             let chars: Vec<char> = text.chars().collect();
             let html = renderer.render_inline(&chars, true);
             let tag = format!("h{}", level + 1);
-            out.push_str(&format!("<{tag} class=\"md-h md-h{level}\">{html}</{tag}>"));
+            let id = renderer.next_heading_id(text);
+            out.push_str(&format!(
+                "<{tag} id=\"{}\" class=\"md-h md-h{level}\"><a class=\"md-anchor\" href=\"#{}\" aria-label=\"链接到本节\">#</a>{html}</{tag}>",
+                escape_html(&id),
+                escape_html(&id)
+            ));
+            i += 1;
+            continue;
+        }
+
+        if parse_horizontal_rule(trimmed) {
+            out.push_str("<hr class=\"md-hr\" />");
             i += 1;
             continue;
         }
@@ -495,6 +547,7 @@ pub fn render_document_html(markdown: &str, slug: &str) -> RenderedDocument {
                 || current_trim.starts_with('>')
                 || opening_fence(current_trim).is_some()
                 || parse_heading(current_trim).is_some()
+                || parse_horizontal_rule(current_trim)
             {
                 break;
             }
@@ -521,6 +574,14 @@ mod tests {
 
     fn html(md: &str) -> String {
         render_document_html(md, "demo").html
+    }
+
+    #[test]
+    fn horizontal_rules_render_as_hr() {
+        assert_eq!(
+            html("before\n\n----\n\nafter\n***\n___"),
+            "<p class=\"md-p\">before</p><hr class=\"md-hr\" /><p class=\"md-p\">after</p><hr class=\"md-hr\" /><hr class=\"md-hr\" />"
+        );
     }
 
     #[test]
@@ -551,9 +612,13 @@ mod tests {
     fn headings_render_with_semantic_levels_and_inline_marks() {
         assert_eq!(
             html("# 一级 **标题**\n\n## 二级\n\n### 三级\n\n#### 四级"),
-            "<h2 class=\"md-h md-h1\">一级 <strong>标题</strong></h2><h3 class=\"md-h md-h2\">二级</h3><h4 class=\"md-h md-h3\">三级</h4><p class=\"md-p\">#### 四级</p>"
+            "<h2 id=\"一级-标题\" class=\"md-h md-h1\"><a class=\"md-anchor\" href=\"#一级-标题\" aria-label=\"链接到本节\">#</a>一级 <strong>标题</strong></h2><h3 id=\"二级\" class=\"md-h md-h2\"><a class=\"md-anchor\" href=\"#二级\" aria-label=\"链接到本节\">#</a>二级</h3><h4 id=\"三级\" class=\"md-h md-h3\"><a class=\"md-anchor\" href=\"#三级\" aria-label=\"链接到本节\">#</a>三级</h4><p class=\"md-p\">#### 四级</p>"
         );
-        assert_eq!(html("# "), "<h2 class=\"md-h md-h1\"></h2>");
+        assert_eq!(
+            html("# "),
+            "<h2 id=\"section\" class=\"md-h md-h1\"><a class=\"md-anchor\" href=\"#section\" aria-label=\"链接到本节\">#</a></h2>"
+        );
+        assert!(html("# Same\n\n# Same").contains("id=\"same-2\""));
     }
 
     #[test]
@@ -602,7 +667,7 @@ mod tests {
         );
         assert_eq!(
             rendered.html,
-            "<p class=\"md-p\">Hello <img class=\"md-img\" src=\"/api/articles/demo/attachments/abc123def4567890\" alt=\"cat\" loading=\"lazy\" decoding=\"async\"></p>"
+            "<p class=\"md-p\">Hello <img class=\"md-img\" src=\"/api/articles/demo/attachments/abc123def4567890?variant=thumb\" data-preview=\"/api/articles/demo/attachments/abc123def4567890?variant=preview\" alt=\"cat\" loading=\"lazy\" decoding=\"async\"></p>"
         );
         assert_eq!(
             rendered.first_image.as_deref(),

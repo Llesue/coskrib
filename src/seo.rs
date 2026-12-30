@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 
 pub const DEFAULT_DESCRIPTION: &str =
-    "Writer 是一张实时的共享纸：和所有人同时编辑同一篇文档，匿名署名 AnonNNNN，随手贴图，所见即所得。";
+    "Coskrib 是一张实时的共享纸：和所有人同时编辑同一篇文档，匿名署名 AnonNNNN，随手贴图，所见即所得。";
 
 pub fn escape_html(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -99,7 +99,7 @@ pub fn make_description(text: &str) -> String {
     description
 }
 
-/// Builds the head tags that replace the `<title>Writer</title>` placeholder in
+/// Builds the head tags that replace the `<title>Coskrib</title>` placeholder in
 /// the Vite `index.html` shell.
 pub fn base_head(title: &str, description: &str, robots: &str) -> String {
     format!(
@@ -112,36 +112,109 @@ pub fn base_head(title: &str, description: &str, robots: &str) -> String {
 
 pub fn new_page_head() -> String {
     base_head(
-        "新建文档 · Writer",
-        "在 Writer 上新建一张实时共享文档，和所有人同时书写。",
+        "新建文档 · Coskrib",
+        "在 Coskrib 上新建一张实时共享文档，和所有人同时书写。",
         "noindex, nofollow",
     )
 }
 
 pub fn not_found_head() -> String {
     base_head(
-        "页面不存在 · Writer",
+        "页面不存在 · Coskrib",
         DEFAULT_DESCRIPTION,
         "noindex, nofollow",
     )
 }
 
 pub fn not_found_body() -> String {
-    r#"<div class="seo-page">
-  <header class="seo-top"><a class="seo-brand" href="/main"><span class="seo-mark">w.</span><span>Writer</span></a></header>
+    format!(
+        r#"<div class="seo-page">
+  <header class="seo-top"><a class="seo-brand" href="/main"><span class="seo-mark">c.</span><span>Coskrib</span></a></header>
   <article class="seo-sheet">
     <p class="seo-kicker">404 · NOT FOUND</p>
     <h1 class="seo-title">这张纸不存在</h1>
     <p class="seo-empty">它可能被删除了，或者地址拼错了。</p>
     <p class="seo-note"><a class="md-link" href="/main">回到 /main</a></p>
   </article>
-</div>"#
-        .to_string()
+  <footer class="seo-foot">Coskrib · {version} · <a class="seo-foot-link" href="/privacy">隐私说明</a></footer>
+</div>"#,
+        version = APP_VERSION,
+    )
+}
+
+pub fn admin_head() -> String {
+    base_head(
+        "管理后台 · Coskrib",
+        "Coskrib 站点管理后台。",
+        "noindex, nofollow",
+    )
+}
+
+pub fn me_head() -> String {
+    base_head(
+        "我的文章 · Coskrib",
+        "查看你在 Coskrib 创建和参与的文章、收藏与置顶，以及最近的协作动态。",
+        "noindex, nofollow",
+    )
+}
+
+pub fn privacy_head() -> String {
+    base_head(
+        "隐私说明 · Coskrib",
+        "Coskrib 隐私说明：说明匿名身份、Cookie、IP 日志、图片与文档数据的收集、使用和保护方式。",
+        "index, follow",
+    )
+}
+
+/// SSR shell for /privacy so the policy is readable without JavaScript.
+pub fn privacy_body() -> String {
+    r##"<div class="seo-page privacy-page">
+  <header class="seo-top">
+    <a class="seo-brand" href="/main"><span class="seo-mark">c.</span><span>Coskrib</span></a>
+    <span class="seo-pill">隐私说明</span>
+  </header>
+  <article class="seo-sheet">
+    <p class="seo-kicker">PRIVACY · 隐私说明</p>
+    <h1 class="seo-title">隐私说明</h1>
+    <p class="seo-meta">最后更新 · 2026-12-30</p>
+    <div class="seo-content privacy-copy">
+      <p>Coskrib 是一个可自托管的实时共享文档工具。本文说明在正常使用本站时会产生哪些数据、这些数据如何被使用和保护，以及你可以怎么做。本站不接入第三方广告、统计或追踪脚本。</p>
+      <h2>我们处理哪些数据</h2>
+      <ul class="privacy-list">
+        <li><strong>匿名身份</strong>：浏览器在本地计算不可逆指纹哈希，服务端据此分配 <code>AnonNNNN</code> 昵称并写入 HttpOnly 身份 Cookie；指纹只用于昵称，不作为权限凭据。可选择自定义昵称和头像，也可随时切回 <code>AnonNNNN</code>。</li>
+        <li><strong>文档与图片</strong>：你输入的文字、上传的图片和修改历史存储在部署者控制的服务端数据库与数据目录中；公开文章内容会被搜索引擎抓取。</li>
+        <li><strong>Cookie 与本地存储</strong>：用于身份（<code>wr_id</code>）、Owner 身份、私密文章访问和主题偏好。敏感 Cookie 均为 HttpOnly，不会把登录凭据放入 localStorage。</li>
+        <li><strong>IP 地址与安全日志</strong>：为防止密码暴力尝试、滥用和排查故障，会记录必要的时间、IP 摘要、操作类型与失败次数；日志不记录 Cookie、密码、访问令牌或正文内容。</li>
+        <li><strong>图片元数据</strong>：上传与下载会清理 EXIF/GPS 等元数据，页面只使用随机附件标识，不暴露原始文件名。</li>
+      </ul>
+      <h2>数据如何使用</h2>
+      <ul class="privacy-list">
+        <li>提供多人实时编辑、权限校验、锁定、私密访问、图片展示与导出功能；</li>
+        <li>识别异常登录尝试并触发限流、提醒 Owner 升级密码；</li>
+        <li>为公开文章生成 SEO 首屏、sitemap 与分享卡片；私密文章不会被搜索引擎收录。</li>
+      </ul>
+      <h2>公开与私密</h2>
+      <p>公开文章允许拿到链接的人查看和参与编辑（受锁定状态与 Owner 设置限制），并可能被搜索引擎收录；私密文章需要 PIN 或密码，默认 <code>noindex, nofollow</code>。Owner 可在文章设置中调整可见性与收录开关。</p>
+      <h2>数据存储与保留</h2>
+      <p>数据保存在部署者配置的服务器中，部署者负责主机安全、备份与保留期限。删除文章或附件后，对应数据会从数据库和上传目录中移除；备份副本按部署者的备份策略过期。图片防盗链与访问控制用于防止第三方将本站图片当作图床滥用。</p>
+      <h2>第三方共享</h2>
+      <p>本站不向第三方出售或共享个人数据，也不加载第三方统计、广告或远程字体。除法律法规要求或部署者维护安全所必需外，不会向外部披露数据。</p>
+      <h2>你的选择与联系</h2>
+      <p>你可以清除浏览器 Cookie 重置匿名身份、使用自定义昵称或切回匿名、让 Owner 移除成员，或删除自己上传的图片。关于本说明或数据处理的疑问，请联系本站部署者/管理员（由部署者在站点设置中提供联系方式）。</p>
+    </div>
+    <div class="privacy-foot">
+      <a class="md-link" href="/main">回到 /main</a>
+      <span class="privacy-dot" aria-hidden="true">·</span>
+      <span class="app-version">__VERSION__</span>
+    </div>
+  </article>
+</div>"##
+        .replace("__VERSION__", APP_VERSION)
 }
 
 pub fn private_page_head() -> String {
     base_head(
-        "私密文档 · Writer",
+        "私密文档 · Coskrib",
         DEFAULT_DESCRIPTION,
         "noindex, nofollow",
     )
@@ -158,17 +231,21 @@ pub fn render_public_page(article: &Article, document: &DocumentRow, base: &str)
     let canonical = format!("{base}/{slug}");
     let rendered = render_document_html(&document.content_md, slug);
     let description = make_description(&document.content_text);
-    let title = format!("/{slug} · Writer");
+    let title = format!("/{slug} · Coskrib");
     let indexable = article.is_indexable();
     let robots = if indexable {
         "index, follow, max-image-preview:large"
     } else {
         "noindex, nofollow"
     };
-    let image = match &rendered.first_image {
-        Some(relative) => format!("{base}{relative}"),
-        None => format!("{base}/og-default.png"),
+    let has_content =
+        !document.content_md.trim().is_empty() || !document.content_text.trim().is_empty();
+    let image = if has_content {
+        format!("{base}/api/articles/{slug}/og.svg")
+    } else {
+        format!("{base}/og-default.png")
     };
+    let fallback_image = format!("{base}/og-default.png");
     let og_type = "article";
     let modified = iso_time(document.updated_at);
     let json_ld = json!({
@@ -181,12 +258,12 @@ pub fn render_public_page(article: &Article, document: &DocumentRow, base: &str)
         "dateModified": modified,
         "isPartOf": {
             "@type": "WebSite",
-            "name": "Writer",
+            "name": "Coskrib",
             "url": base
         },
         "publisher": {
             "@type": "Organization",
-            "name": "Writer"
+            "name": "Coskrib"
         }
     });
     let json_ld_text = serde_json::to_string(&json_ld)
@@ -198,13 +275,14 @@ pub fn render_public_page(article: &Article, document: &DocumentRow, base: &str)
     <meta name="description" content="{description}" />
     <meta name="robots" content="{robots}" />
     <link rel="canonical" href="{canonical}" />
-    <meta property="og:site_name" content="Writer" />
+    <meta property="og:site_name" content="Coskrib" />
     <meta property="og:type" content="{og_type}" />
     <meta property="og:title" content="{title}" />
     <meta property="og:description" content="{description}" />
     <meta property="og:url" content="{canonical}" />
     <meta property="og:image" content="{image}" />
-    <meta property="og:image:alt" content="/{slug} · Writer" />
+    <meta property="og:image:fallback" content="{fallback_image}" />
+    <meta property="og:image:alt" content="/{slug} · Coskrib" />
     <meta property="article:modified_time" content="{modified}" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="{title}" />
@@ -217,6 +295,7 @@ pub fn render_public_page(article: &Article, document: &DocumentRow, base: &str)
         canonical = escape_html(&canonical),
         og_type = og_type,
         image = escape_html(&image),
+        fallback_image = escape_html(&fallback_image),
         slug = escape_html(slug),
         modified = escape_html(&modified),
         json_ld = json_ld_text,
@@ -230,7 +309,7 @@ pub fn render_public_page(article: &Article, document: &DocumentRow, base: &str)
     let body = format!(
         r#"<div class="seo-page">
   <header class="seo-top">
-    <a class="seo-brand" href="/main"><span class="seo-mark">w.</span><span>Writer</span></a>
+    <a class="seo-brand" href="/main"><span class="seo-mark">c.</span><span>Coskrib</span></a>
     <span class="seo-pill">公开文档</span>
   </header>
   <article class="seo-sheet">
@@ -240,7 +319,7 @@ pub fn render_public_page(article: &Article, document: &DocumentRow, base: &str)
     <div class="seo-content md">{content}</div>
     <p class="seo-note">启用 JavaScript 后即可直接参与实时编辑。</p>
   </article>
-  <footer class="seo-foot">Writer · 一张实时的共享纸 · {version}</footer>
+  <footer class="seo-foot">Coskrib · 一张实时的共享纸 · {version} · <a class="seo-foot-link" href="/privacy">隐私说明</a></footer>
 </div>"#,
         slug = escape_html(slug),
         updated = escape_html(&date_time_display(document.updated_at)),

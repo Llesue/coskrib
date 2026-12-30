@@ -13,29 +13,38 @@ use chrono::Utc;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use rusqlite::params;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::io::Cursor;
 
 // ---------------------------------------------------------------------------
 // Attachments
 // ---------------------------------------------------------------------------
 
-fn sanitize_filename(raw: &str, extension: &str) -> String {
-    let normalized = raw.replace('\\', "/");
-    let base = normalized.rsplit('/').next().unwrap_or("");
-    let cleaned: String = base
-        .chars()
-        .filter(|ch| !ch.is_control() && !matches!(ch, '"' | '<' | '>' | ':' | '|' | '?' | '*'))
-        .take(120)
-        .collect();
-    let trimmed = cleaned.trim().trim_matches('.').trim();
-    if trimmed.is_empty() {
-        format!("image.{extension}")
-    } else {
-        trimmed.to_string()
-    }
+const THUMB_SIZE: u32 = 96;
+const PREVIEW_MAX: u32 = 1600;
+
+struct ProcessedImage {
+    extension: &'static str,
+    mime: &'static str,
+    width: u32,
+    height: u32,
+    original: Vec<u8>,
+    thumb: Vec<u8>,
+    preview: Vec<u8>,
 }
 
-fn validate_image(bytes: &[u8]) -> ApiResult<(&'static str, &'static str, u32, u32)> {
+fn encode_webp(image: &image::DynamicImage) -> ApiResult<Vec<u8>> {
+    let mut cursor = Cursor::new(Vec::new());
+    image
+        .write_to(&mut cursor, image::ImageFormat::WebP)
+        .map_err(|_| ApiError::internal("failed to encode image preview"))?;
+    Ok(cursor.into_inner())
+}
+
+/// Decodes the upload under strict resource limits, strips metadata by
+/// re-encoding (except GIF, where animation must be preserved), and produces
+/// tiny square thumbnails plus a bounded WebP preview for the lightbox.
+fn process_image(bytes: &[u8]) -> ApiResult<ProcessedImage> {
     let format = image::guess_format(bytes).map_err(|_| {
         ApiError::bad_request(
             "invalid_image_type",
@@ -54,7 +63,12 @@ fn validate_image(bytes: &[u8]) -> ApiResult<(&'static str, &'static str, u32, u
             ))
         }
     };
-    let reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_image_width = Some(MAX_ATTACHMENT_DIMENSION);
+    limits.max_image_height = Some(MAX_ATTACHMENT_DIMENSION);
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(limits.clone());
     let (width, height) = reader.into_dimensions().map_err(|_| {
         ApiError::bad_request("invalid_image", "image file is corrupted or unreadable")
     })?;
@@ -70,7 +84,106 @@ fn validate_image(bytes: &[u8]) -> ApiResult<(&'static str, &'static str, u32, u
             "image dimensions exceed the limit (10000 px per side, 40 megapixels)",
         ));
     }
-    Ok((extension, mime, width, height))
+    let mut decode_reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    decode_reader.limits(limits);
+    let image = decode_reader.decode().map_err(|_| {
+        ApiError::bad_request("invalid_image", "image file is corrupted or unreadable")
+    })?;
+
+    let original = match format {
+        image::ImageFormat::Gif => bytes.to_vec(),
+        image::ImageFormat::Jpeg => {
+            let mut out = Vec::new();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 88);
+            encoder
+                .encode_image(&image.to_rgb8())
+                .map_err(|_| ApiError::internal("failed to re-encode image"))?;
+            out
+        }
+        image::ImageFormat::Png => {
+            let mut cursor = Cursor::new(Vec::new());
+            image
+                .write_to(&mut cursor, image::ImageFormat::Png)
+                .map_err(|_| ApiError::internal("failed to re-encode image"))?;
+            cursor.into_inner()
+        }
+        _ => encode_webp(&image)?,
+    };
+
+    let thumb_image = image.resize_to_fill(
+        THUMB_SIZE,
+        THUMB_SIZE,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let thumb = encode_webp(&thumb_image)?;
+    let preview_image = if image.width() > PREVIEW_MAX || image.height() > PREVIEW_MAX {
+        image.resize(
+            PREVIEW_MAX,
+            PREVIEW_MAX,
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        image.clone()
+    };
+    let preview = encode_webp(&preview_image)?;
+
+    Ok(ProcessedImage {
+        extension,
+        mime,
+        width,
+        height,
+        original,
+        thumb,
+        preview,
+    })
+}
+
+/// Processes an avatar upload: same strict validation as attachments, then a
+/// small 256px square WebP with metadata stripped by re-encoding.
+pub fn process_avatar(bytes: &[u8]) -> ApiResult<Vec<u8>> {
+    let processed = process_image(bytes)?;
+    let decoded = image::load_from_memory_with_format(&processed.preview, image::ImageFormat::WebP)
+        .map_err(|_| ApiError::internal("failed to decode avatar preview"))?;
+    let square = decoded.resize_to_fill(256, 256, image::imageops::FilterType::Lanczos3);
+    encode_webp(&square)
+}
+
+fn referer_host(referer: &str) -> Option<String> {
+    let (_, rest) = referer.split_once("://")?;
+    let authority = rest.split('/').next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    Some(authority.to_ascii_lowercase())
+}
+
+/// Blocks third-party hotlinking while allowing same-origin pages, direct
+/// navigation/downloads and crawlers that send no Referer.
+fn hotlink_denied(headers: &HeaderMap) -> bool {
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.eq_ignore_ascii_case("cross-site"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(referer) = headers
+        .get(header::REFERER)
+        .and_then(|value| value.to_str().ok())
+    {
+        if let Some(ref_host) = referer_host(referer) {
+            if let Some(host) = headers
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok())
+            {
+                if !ref_host.eq_ignore_ascii_case(host.trim()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn upload_error(err: axum::extract::multipart::MultipartError) -> ApiError {
@@ -98,7 +211,7 @@ pub async fn upload_attachment(
     let access = state.authorize_edit(&slug, &user, &headers).await?;
     let article = access.article;
 
-    let mut uploaded: Option<(Vec<u8>, String)> = None;
+    let mut uploaded: Option<Vec<u8>> = None;
     loop {
         let field = match multipart.next_field().await {
             Ok(Some(field)) => field,
@@ -108,10 +221,6 @@ pub async fn upload_attachment(
         if field.name() != Some("file") {
             continue;
         }
-        let original_name = field
-            .file_name()
-            .map(str::to_string)
-            .unwrap_or_else(|| "image".to_string());
         let bytes = field.bytes().await.map_err(upload_error)?;
         if bytes.len() > MAX_UPLOAD_BYTES {
             return Err(ApiError::payload_too_large(format!(
@@ -119,10 +228,10 @@ pub async fn upload_attachment(
                 MAX_UPLOAD_BYTES / (1024 * 1024)
             )));
         }
-        uploaded = Some((bytes.to_vec(), original_name));
+        uploaded = Some(bytes.to_vec());
         break;
     }
-    let Some((bytes, original_name)) = uploaded else {
+    let Some(bytes) = uploaded else {
         return Err(ApiError::bad_request(
             "missing_file",
             "multipart field 'file' is required",
@@ -132,23 +241,31 @@ pub async fn upload_attachment(
         return Err(ApiError::bad_request("empty_file", "the image is empty"));
     }
 
-    let (extension, mime, width, height) = validate_image(&bytes)?;
-    let filename = sanitize_filename(&original_name, extension);
+    let processed = process_image(&bytes)?;
     let attachment_id = repo::random_hex(8);
-    let storage_key = format!("{}/{}.{}", article.id, attachment_id, extension);
+    let short_name = format!("image-{}.{}", &attachment_id[..8], processed.extension);
+    let storage_key = format!("{}/{}.{}", article.id, attachment_id, processed.extension);
+    let thumb_key = format!("{}/{}.thumb.webp", article.id, attachment_id);
+    let preview_key = format!("{}/{}.preview.webp", article.id, attachment_id);
     let article_dir = state.config.uploads_dir().join(&article.id);
+    let cache_article_dir = state.config.cache_dir().join(&article.id);
     tokio::fs::create_dir_all(&article_dir).await?;
-    let disk_path = article_dir.join(format!("{attachment_id}.{extension}"));
-    tokio::fs::write(&disk_path, &bytes).await?;
+    tokio::fs::create_dir_all(&cache_article_dir).await?;
+    let original_path = article_dir.join(format!("{}.{}", attachment_id, processed.extension));
+    let thumb_path = cache_article_dir.join(format!("{}.thumb.webp", attachment_id));
+    let preview_path = cache_article_dir.join(format!("{}.preview.webp", attachment_id));
+    tokio::fs::write(&original_path, &processed.original).await?;
+    tokio::fs::write(&thumb_path, &processed.thumb).await?;
+    tokio::fs::write(&preview_path, &processed.preview).await?;
 
     let dto = AttachmentDto {
         url: repo::attachment_url(&article.slug, &attachment_id),
         id: attachment_id.clone(),
-        filename: filename.clone(),
-        mime: mime.to_string(),
-        width,
-        height,
-        size_bytes: bytes.len() as u32,
+        filename: short_name,
+        mime: processed.mime.to_string(),
+        width: processed.width,
+        height: processed.height,
+        size_bytes: processed.original.len() as u32,
     };
 
     let insert_result = {
@@ -156,13 +273,15 @@ pub async fn upload_attachment(
         let article_id = article.id.clone();
         let uploader_id = user.id.clone();
         let storage_key = storage_key.clone();
+        let thumb_key = thumb_key.clone();
+        let preview_key = preview_key.clone();
         state
             .db
             .call(move |conn| {
                 conn.execute(
                     "INSERT INTO attachments
-                     (id, article_id, uploader_id, filename, mime, size_bytes, width, height, storage_key, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                     (id, article_id, uploader_id, filename, mime, size_bytes, width, height, storage_key, created_at, thumb_key, preview_key)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                     params![
                         dto.id,
                         article_id,
@@ -173,7 +292,9 @@ pub async fn upload_attachment(
                         dto.width,
                         dto.height,
                         storage_key,
-                        repo::now_secs()
+                        repo::now_secs(),
+                        thumb_key,
+                        preview_key
                     ],
                 )?;
                 Ok(())
@@ -181,7 +302,9 @@ pub async fn upload_attachment(
             .await
     };
     if let Err(err) = insert_result {
-        let _ = tokio::fs::remove_file(&disk_path).await;
+        let _ = tokio::fs::remove_file(&original_path).await;
+        let _ = tokio::fs::remove_file(&thumb_path).await;
+        let _ = tokio::fs::remove_file(&preview_path).await;
         return Err(err);
     }
 
@@ -191,6 +314,7 @@ pub async fn upload_attachment(
 #[derive(Deserialize)]
 pub struct MediaQuery {
     download: Option<String>,
+    variant: Option<String>,
 }
 
 /// Resolves the browser identity from the cookie for routes where it is only
@@ -224,6 +348,13 @@ pub async fn get_attachment(
             ));
         };
         state.check_view_access(&article, &identity, &headers)?;
+        state.ensure_not_banned(&article, &identity).await?;
+    }
+    if hotlink_denied(&headers) {
+        return Err(ApiError::forbidden(
+            "hotlink_blocked",
+            "image hotlinking from other sites is not allowed",
+        ));
     }
 
     let article_id = article.id.clone();
@@ -238,9 +369,29 @@ pub async fn get_attachment(
         })
         .await?;
 
+    let variant = query.variant.as_deref().unwrap_or("original");
+    let (key, content_type) = match variant {
+        "thumb" if attachment.thumb_key.is_some() => (
+            attachment.thumb_key.clone().unwrap_or_default(),
+            "image/webp".to_string(),
+        ),
+        "preview" if attachment.preview_key.is_some() => (
+            attachment.preview_key.clone().unwrap_or_default(),
+            "image/webp".to_string(),
+        ),
+        _ => (attachment.storage_key.clone(), attachment.dto.mime.clone()),
+    };
+    let variant_tag = match variant {
+        "thumb" if attachment.thumb_key.is_some() => "thumb",
+        "preview" if attachment.preview_key.is_some() => "preview",
+        _ => "orig",
+    };
     let etag = format!(
-        "\"att-{}-{}\"",
-        attachment.dto.id, attachment.dto.size_bytes
+        "\"att-{}-{}-{}-{}\"",
+        attachment.dto.id,
+        attachment.dto.size_bytes,
+        variant_tag,
+        key.len()
     );
     let cache_control = if article.is_private() {
         "private, max-age=3600"
@@ -261,12 +412,30 @@ pub async fn get_attachment(
             .map_err(|_| ApiError::internal("failed to build response"));
     }
 
-    let file_name = std::path::Path::new(&attachment.storage_key)
+    let file_name = std::path::Path::new(&key)
         .file_name()
         .ok_or_else(|| ApiError::internal("invalid stored attachment key"))?;
-    let disk_path = state.config.uploads_dir().join(&article.id).join(file_name);
+    let base_dir = if variant_tag == "orig" {
+        state.config.uploads_dir()
+    } else {
+        state.config.cache_dir()
+    };
+    let disk_path = base_dir.join(&article.id).join(file_name);
     let bytes = match tokio::fs::read(&disk_path).await {
         Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && variant_tag != "orig" => {
+            let legacy_path = state.config.uploads_dir().join(&article.id).join(file_name);
+            match tokio::fs::read(&legacy_path).await {
+                Ok(bytes) => bytes,
+                Err(legacy_err) if legacy_err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ApiError::not_found(
+                        "attachment_not_found",
+                        "attachment file is missing",
+                    ));
+                }
+                Err(legacy_err) => return Err(ApiError::from(legacy_err)),
+            }
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(ApiError::not_found(
                 "attachment_not_found",
@@ -288,7 +457,7 @@ pub async fn get_attachment(
         })
         .collect();
     let encoded = utf8_percent_encode(filename, NON_ALPHANUMERIC).to_string();
-    let disposition_type = if query.download.as_deref() == Some("1") {
+    let disposition_type = if query.download.as_deref() == Some("1") && variant_tag == "orig" {
         "attachment"
     } else {
         "inline"
@@ -298,7 +467,7 @@ pub async fn get_attachment(
 
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, attachment.dto.mime.as_str())
+        .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, bytes.len().to_string())
         .header(header::CONTENT_DISPOSITION, disposition)
         .header(header::CACHE_CONTROL, cache_control)
@@ -362,15 +531,25 @@ pub async fn delete_attachment(
 
 pub async fn remove_upload_files(state: &AppState, article_id: &str, storage_keys: &[String]) {
     let article_dir = state.config.uploads_dir().join(article_id);
+    let cache_dir = state.config.cache_dir().join(article_id);
     for storage_key in storage_keys {
         let Some(file_name) = std::path::Path::new(storage_key).file_name() else {
             continue;
         };
-        let path = article_dir.join(file_name);
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => tracing::warn!(error = %err, "failed to remove attachment file"),
+        let file_name = file_name.to_string_lossy();
+        let stem = file_name.split('.').next().unwrap_or(&file_name);
+        for path in [
+            article_dir.join(file_name.as_ref()),
+            cache_dir.join(format!("{stem}.thumb.webp")),
+            cache_dir.join(format!("{stem}.preview.webp")),
+            article_dir.join(format!("{stem}.thumb.webp")),
+            article_dir.join(format!("{stem}.preview.webp")),
+        ] {
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => tracing::warn!(error = %err, "failed to remove attachment file"),
+            }
         }
     }
 }
@@ -382,10 +561,165 @@ pub async fn remove_upload_files(state: &AppState, article_id: &str, storage_key
 #[derive(Deserialize)]
 pub struct ExportQuery {
     format: Option<String>,
+    lang: Option<String>,
 }
 
-/// GET /api/articles/{slug}/export?format=md|txt — downloads the latest
-/// persisted snapshot of the shared document.
+fn attachment_refs(slug: &str, markdown: &str) -> Vec<String> {
+    let prefix = format!("/api/articles/{slug}/attachments/");
+    let bytes = markdown.as_bytes();
+    let mut ids = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = markdown[search_from..].find(&prefix) {
+        let start = search_from + rel + prefix.len();
+        let mut end = start;
+        while end < bytes.len() {
+            let ch = bytes[end] as char;
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        if end > start && end - start <= 64 {
+            let id = markdown[start..end].to_string();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        search_from = end.max(start + 1);
+        if search_from >= markdown.len() {
+            break;
+        }
+    }
+    ids
+}
+
+fn export_markdown(
+    article: &crate::models::Article,
+    body: &str,
+    exported_at: &str,
+    lang: &str,
+) -> String {
+    let mut out = format!("# /{}\n\n", article.slug);
+    if lang == "en" {
+        out.push_str(&format!(
+            "> Shared document · Exported at {exported_at}\n\n---\n\n"
+        ));
+    } else {
+        out.push_str(&format!("> 共享文档 · 导出于 {exported_at}\n\n---\n\n"));
+    }
+    let body = body.trim_end();
+    if body.is_empty() {
+        out.push_str(if lang == "en" {
+            "_This document is still empty_\n"
+        } else {
+            "_这篇文档还是空的_\n"
+        });
+    } else {
+        out.push_str(body);
+        out.push('\n');
+    }
+    out
+}
+
+fn export_html_document(
+    article: &crate::models::Article,
+    markdown: &str,
+    base: &str,
+    printable: bool,
+    lang: &str,
+) -> String {
+    let en = lang == "en";
+    let rendered = crate::markdown::render_document_html(markdown, &article.slug);
+    let body_html = if rendered.html.is_empty() {
+        if en {
+            "<p class=\"empty\">This document is still empty.</p>".to_string()
+        } else {
+            "<p class=\"empty\">这篇文档还是空的。</p>".to_string()
+        }
+    } else {
+        rendered
+            .html
+            .replace("=\"/api/", &format!("=\"{base}/api/"))
+    };
+    let title = format!("/{} · Coskrib", article.slug);
+    let print_css = if printable {
+        "@media print { body { margin: 0; } .sheet { box-shadow: none; border: 0; max-width: none; } .print-toolbar { display: none; } .print-hint { display: none; } .print-btn { display: none; } }"
+    } else {
+        ""
+    };
+    let print_toolbar = if printable {
+        if en {
+            "<div class=\"print-toolbar\"><button class=\"print-btn\" type=\"button\" data-print-page>Print / Save as PDF</button><span class=\"print-hint\">Use the browser or system print dialog to save this page as PDF.</span></div>"
+        } else {
+            "<div class=\"print-toolbar\"><button class=\"print-btn\" type=\"button\" data-print-page>打印 / 另存为 PDF</button><span class=\"print-hint\">使用浏览器或系统打印对话框即可保存为 PDF。</span></div>"
+        }
+    } else {
+        ""
+    };
+    let print_script = if printable {
+        "<script src=\"/print-export.js\" defer></script>"
+    } else {
+        ""
+    };
+    let kicker = if en {
+        "Coskrib · Shared document"
+    } else {
+        "Coskrib · 共享文档"
+    };
+    format!(
+        r#"<!doctype html>
+<html lang="{lang_attr}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<style>
+:root {{ color-scheme: light; }}
+body {{ margin: 0; background: #f1ecdf; color: #1f1c18; font-family: Georgia, "Songti SC", serif; line-height: 1.75; }}
+.sheet {{ max-width: 760px; margin: 32px auto; padding: 48px 56px; background: #fffdf8; border: 1px solid #d9cfb9; border-radius: 8px; box-shadow: 0 8px 30px rgba(60,40,20,.08); }}
+.kicker {{ font: 12px/1.4 ui-monospace, monospace; letter-spacing: .18em; color: #a45a3c; text-transform: uppercase; }}
+h1.title {{ font-size: 34px; margin: 8px 0 28px; }}
+h2, h3, h4 {{ font-family: inherit; line-height: 1.3; margin: 1.4em 0 .5em; }}
+h2 {{ font-size: 26px; }} h3 {{ font-size: 21px; }} h4 {{ font-size: 17px; }}
+.md-anchor {{ text-decoration: none; color: #b5a58c; margin-left: .35em; font-weight: 400; }}
+blockquote {{ margin: 1em 0; padding: .4em 1em; border-left: 3px solid #c25430; color: #5a5043; }}
+pre {{ background: #f4efe4; padding: 14px 16px; border-radius: 6px; overflow-x: auto; }}
+code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em; }}
+img {{ max-width: 100%; height: auto; border-radius: 4px; }}
+hr {{ border: 0; border-top: 1px solid #d9cfb9; margin: 2em 0; }}
+a {{ color: #8a3d24; }}
+.md-spoiler {{ background: #e8dfcf; padding: 0 .2em; border-radius: 3px; }}
+.print-toolbar {{ display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 0 0 20px; }}
+.print-btn {{ font: 600 13px/1.2 ui-monospace, monospace; padding: 9px 14px; border-radius: 8px; border: 1px solid #b58b72; background: #f4e7d9; color: #5a2c18; cursor: pointer; }}
+.print-btn:hover {{ background: #eedccb; }}
+.print-hint {{ font: 13px/1.5 ui-monospace, monospace; color: #8a7b66; }}
+{print_css}
+</style>
+</head>
+<body>
+<main class="sheet">
+<p class="kicker">{kicker}</p>
+<h1 class="title">/{slug}</h1>
+{print_toolbar}
+<div class="content">{body_html}</div>
+</main>
+{print_script}
+</body>
+</html>
+"#,
+        lang_attr = if en { "en" } else { "zh-CN" },
+        title = crate::seo::escape_html(&title),
+        slug = crate::seo::escape_html(&article.slug),
+        body_html = body_html,
+        kicker = kicker,
+        print_toolbar = print_toolbar,
+        print_script = print_script,
+        print_css = print_css,
+    )
+}
+
+/// GET /api/articles/{slug}/export?format=md|txt|html|pdf|zip
 pub async fn export_article(
     State(state): State<AppState>,
     Path(slug): Path<String>,
@@ -395,16 +729,22 @@ pub async fn export_article(
 ) -> ApiResult<Response> {
     let article = state.fetch_article(&slug).await?;
     state.check_view_access(&article, &user, &headers)?;
+    state.ensure_not_banned(&article, &user).await?;
 
     let format = query
         .format
         .unwrap_or_else(|| "md".to_string())
         .trim()
         .to_ascii_lowercase();
-    if format != "md" && format != "txt" {
+    let lang = if query.lang.as_deref() == Some("en") {
+        "en"
+    } else {
+        "zh"
+    };
+    if !matches!(format.as_str(), "md" | "txt" | "html" | "pdf" | "zip") {
         return Err(ApiError::bad_request(
             "invalid_format",
-            "format must be 'md' or 'txt'",
+            "format must be 'md', 'txt', 'html', 'pdf' or 'zip'",
         ));
     }
 
@@ -415,28 +755,103 @@ pub async fn export_article(
         .await?;
     let exported_at = Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
 
-    let (content, content_type, filename) = if format == "md" {
-        let mut out = format!("# /{}\n\n", article.slug);
-        out.push_str(&format!("> 共享文档 · 导出于 {exported_at}\n\n---\n\n"));
-        let body = document.content_md.trim_end();
-        if body.is_empty() {
-            out.push_str("_这篇文档还是空的_\n");
-        } else {
-            out.push_str(body);
-            out.push('\n');
+    if format == "zip" {
+        let refs = attachment_refs(&article.slug, &document.content_md);
+        let article_id = article.id.clone();
+        let refs_for_db = refs.clone();
+        let attachments = state
+            .db
+            .call(move |conn| {
+                let mut map: HashMap<String, (String, String)> = HashMap::new();
+                for id in refs_for_db {
+                    if let Some(found) = repo::find_attachment(conn, &article_id, &id, &slug)
+                        .map_err(ApiError::from)?
+                    {
+                        map.insert(id, (found.dto.filename, found.storage_key));
+                    }
+                }
+                Ok(map)
+            })
+            .await?;
+
+        let mut rewritten = document.content_md.clone();
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for id in &refs {
+            let Some((filename, storage_key)) = attachments.get(id) else {
+                continue;
+            };
+            let Some(file_name) = std::path::Path::new(storage_key).file_name() else {
+                continue;
+            };
+            let path = state.config.uploads_dir().join(&article.id).join(file_name);
+            let bytes = match tokio::fs::read(&path).await {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            };
+            let relative = format!("images/{filename}");
+            let full = format!("/api/articles/{}/attachments/{}", article.slug, id);
+            rewritten = rewritten.replace(&full, &relative);
+            files.push((relative, bytes));
         }
+        let mut zip = crate::zip::ZipWriter::new();
+        let markdown_export = export_markdown(&article, &rewritten, &exported_at, lang);
+        zip.add_file(&format!("{}.md", article.slug), markdown_export.as_bytes())
+            .map_err(ApiError::internal)?;
+        for (name, bytes) in files {
+            zip.add_file(&name, &bytes).map_err(ApiError::internal)?;
+        }
+        let archive = zip.finish().map_err(ApiError::internal)?;
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/zip")
+            .header(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{}.zip\"", article.slug),
+            )
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from(archive))
+            .map_err(|_| ApiError::internal("failed to build export"));
+    }
+
+    if format == "html" || format == "pdf" {
+        let base = crate::seo::base_url(&state, &headers);
+        let html =
+            export_html_document(&article, &document.content_md, &base, format == "pdf", lang);
+        let disposition = if format == "html" {
+            format!("attachment; filename=\"{}.html\"", article.slug)
+        } else {
+            format!("inline; filename=\"{}.html\"", article.slug)
+        };
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::CONTENT_DISPOSITION, disposition)
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from(html))
+            .map_err(|_| ApiError::internal("failed to build export"));
+    }
+
+    let (content, content_type, filename) = if format == "md" {
         (
-            out,
+            export_markdown(&article, &document.content_md, &exported_at, lang),
             "text/markdown; charset=utf-8",
             format!("{}.md", article.slug),
         )
     } else {
         let mut out = format!("/{}\n", article.slug);
-        out.push_str(&format!("共享文档 · 导出于 {exported_at}\n"));
+        if lang == "en" {
+            out.push_str(&format!("Shared document · Exported at {exported_at}\n"));
+        } else {
+            out.push_str(&format!("共享文档 · 导出于 {exported_at}\n"));
+        }
         out.push_str("========================================\n\n");
         let body = document.content_text.trim_end();
         if body.is_empty() {
-            out.push_str("（这篇文档还是空的）\n");
+            out.push_str(if lang == "en" {
+                "(This document is still empty)\n"
+            } else {
+                "（这篇文档还是空的）\n"
+            });
         } else {
             out.push_str(body);
             out.push('\n');

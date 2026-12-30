@@ -3,6 +3,7 @@
   import { ArrowLeft, ArrowRight, KeyRound, LockKeyhole } from "lucide-svelte";
   import { api, ApiError } from "../lib/api.js";
   import { APP_VERSION_LABEL } from "../lib/version.js";
+  import { t } from "../lib/i18n.svelte.js";
   import BareHeader from "./BareHeader.svelte";
 
   let { slug, navigate, onUnlocked } = $props();
@@ -14,8 +15,11 @@
   let cooldown = $state(0);
   let timer = null;
 
+  $effect(() => {
+    document.title = t("私密文档 · Coskrib");
+  });
+
   onMount(() => {
-    document.title = `私密文档 · Writer`;
     requestAnimationFrame(() => document.getElementById("gate-pin")?.focus());
   });
   onDestroy(() => {
@@ -53,7 +57,7 @@
     event?.preventDefault();
     if (submitting || cooldown > 0) return;
     if (!/^\d{4}$/.test(pin)) {
-      error = "请输入 4 位数字密码";
+      error = t("请输入 4 位数字密码");
       triggerShake();
       return;
     }
@@ -65,23 +69,23 @@
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.code === "too_many_attempts") {
-          error = "尝试次数过多，请稍后再试";
+          error = t("尝试次数过多，请稍后再试");
           startCooldown(err.retryAfterSecs || 60);
         } else if (err.code === "invalid_pin") {
-          error = "密码不对，再试一次";
+          error = t("密码不对，再试一次");
           pin = "";
           triggerShake();
           requestAnimationFrame(() => document.getElementById("gate-pin")?.focus());
         } else if (err.code === "invalid_pin_format") {
-          error = "密码必须是 4 位数字";
+          error = t("密码必须是 4 位数字");
           triggerShake();
         } else if (err.code === "network_error") {
           error = err.message;
         } else {
-          error = err.message || "验证失败，请稍后再试";
+          error = err.message || t("验证失败，请稍后再试");
         }
       } else {
-        error = "验证失败，请稍后再试";
+        error = t("验证失败，请稍后再试");
       }
     } finally {
       submitting = false;
@@ -98,12 +102,12 @@
       <div class="gate-seal" aria-hidden="true">
         <LockKeyhole size={26} strokeWidth={1.8} />
       </div>
-      <p class="kicker">PRIVATE SHEET · 私密文档</p>
+      <p class="kicker">{t("PRIVATE SHEET · 私密文档")}</p>
       <h1 class="gate-title">/{slug}</h1>
-      <p class="gate-copy">这是一张上锁的纸。输入 4 位密码，进入后即可一起实时编辑。</p>
+      <p class="gate-copy">{t("这是一张上锁的纸。输入 4 位密码，进入后即可一起实时编辑。")}</p>
 
       <form class="gate-form" onsubmit={handleSubmit}>
-        <label class="sr-only" for="gate-pin">4 位密码</label>
+        <label class="sr-only" for="gate-pin">{t("4 位密码")}</label>
         <div class={["pin-box", { shake, "has-error": !!error }]}>
           <KeyRound size={18} strokeWidth={1.9} aria-hidden="true" />
           <input
@@ -122,26 +126,29 @@
           />
         </div>
         <div class="gate-error-row" id="gate-error" role="alert" aria-live="assertive">
-          {#if error}{error}{:else if cooldown > 0}请在 {cooldown} 秒后重试{:else}&nbsp;{/if}
+          {#if error}{error}{:else if cooldown > 0}{t("请在 {cooldown} 秒后重试", { cooldown })}{:else}&nbsp;{/if}
         </div>
         <button class="btn btn-ink btn-lg gate-submit" type="submit" disabled={submitting || cooldown > 0 || pin.length !== 4}>
           {#if submitting}
-            <span class="spinner" aria-hidden="true"></span> 正在验证…
+            <span class="spinner" aria-hidden="true"></span> {t("正在验证…")}
           {:else if cooldown > 0}
-            请等待 {cooldown} 秒
+            {t("请等待 {cooldown} 秒", { cooldown })}
           {:else}
-            进入文档 <ArrowRight size={17} strokeWidth={2} />
+            {t("进入文档")} <ArrowRight size={17} strokeWidth={2} />
           {/if}
         </button>
       </form>
 
       <div class="gate-footer">
         <button class="text-link" type="button" onclick={() => navigate("/main")}>
-          <ArrowLeft size={14} strokeWidth={2} /> 回到 /main
+          <ArrowLeft size={14} strokeWidth={2} /> {t("回到 /main")}
         </button>
-        <span class="gate-hint">私密文档不会被搜索引擎收录</span>
+        <span class="gate-hint">{t("私密文档不会被搜索引擎收录")}</span>
       </div>
-      <p class="card-version">Writer · {APP_VERSION_LABEL}</p>
+      <p class="card-version">
+        Coskrib · {APP_VERSION_LABEL} ·
+        <a class="version-link" href="/privacy" onclick={(event) => { event.preventDefault(); navigate("/privacy"); }}>{t("隐私说明")}</a>
+      </p>
     </section>
   </main>
 </div>
